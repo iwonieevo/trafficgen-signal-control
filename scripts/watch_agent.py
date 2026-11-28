@@ -1,4 +1,4 @@
-"""Watch a controller run the traffic light in SUMO-GUI: a trained agent, fixed-time or random.
+"""Watch a controller run the traffic lights in SUMO-GUI: a trained agent, fixed-time or random.
 
 The window opens, the simulation starts at once and the window closes at the end of the
 episode. ``--delay`` slows it down so that the switching of the lights can be followed.
@@ -23,13 +23,23 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=1000)
     parser.add_argument("--seconds", type=int, help="episode length, default: last departure")
     parser.add_argument(
+        "--additional",
+        type=Path,
+        nargs="+",
+        default=[],
+        help="SUMO additional files, for example tuned fixed-time programs tls.<name>.add.xml",
+    )
+    parser.add_argument(
         "--delay", type=int, default=50, help="milliseconds per simulated second (default 50)"
     )
     args = parser.parse_args()
 
     files = scenario_files(find_config(args.traffic))
     settings = EnvSettings(
-        num_seconds=args.seconds, gui=True, fixed_time=args.controller == "fixed"
+        num_seconds=args.seconds,
+        gui=True,
+        fixed_time=args.controller == "fixed",
+        additional_files=tuple(args.additional),
     )
     policy = None
     if args.controller not in ("fixed", "random"):

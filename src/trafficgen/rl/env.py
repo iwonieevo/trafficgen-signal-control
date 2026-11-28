@@ -1,22 +1,30 @@
-"""Reinforcement learning environment for traffic signal control in SUMO.
+"""Reinforcement learning environments for traffic signal control in SUMO.
 
-The environment wraps ``SumoEnvironment`` from sumo-rl in single agent mode: one agent
-controls the only traffic light of a network. Every ``delta_time`` seconds it chooses the
-next green phase, and sumo-rl inserts the yellow phase and enforces the minimum and
-maximum green time.
+The environments wrap ``SumoEnvironment`` from sumo-rl. Every traffic light is controlled
+by an agent: every ``delta_time`` seconds it chooses the next green phase, and sumo-rl
+inserts the yellow phase and enforces the minimum and maximum green time.
+
+- ``SignalControlEnv``: a network with one traffic light, as a standard Gymnasium
+  environment.
+- ``MultiSignalControlEnv``: a network with several traffic lights, such as ``grid-2x2``,
+  with one agent per light. ``trafficgen.rl.multi_agent`` lets one shared policy learn
+  from all of them.
+
+For every traffic light:
 
 - Observation: a one-hot vector of the current green phase, a flag telling whether the
   minimum green time has passed, and the density and queue of each incoming lane.
 - Action: index of the next green phase, taken from the ``tlLogic`` of the network.
-- Reward: by default the decrease of the total waiting time since the previous decision.
+- Reward: by default the decrease of the waiting time at the light since the previous
+  decision.
 
 Traffic comes from one or more route files: the fixed demand of a scenario, or the routes
 of runs of the traffic generator. With several files, every episode draws one of them, so
 an agent can be trained on different days, hours or volumes.
 
-With ``fixed_time=True`` the agent's actions are ignored and the traffic light runs the
-program of the network. This is the fixed-time baseline in the same environment, so it is
-measured exactly like an agent.
+With ``fixed_time=True`` the actions are ignored and the traffic lights run the programs of
+the network, or the programs of ``additional_files``. This is the fixed-time baseline in
+the same environment, so it is measured exactly like an agent.
 
 Sources:
 
@@ -44,7 +52,7 @@ class ScenarioFiles:
     """Input files of a SUMO scenario or of a run of the traffic generator.
 
     Attributes:
-        net_file: Road network, with exactly one traffic light.
+        net_file: Road network with traffic lights.
         route_file: Vehicles, routes and flows.
     """
 
@@ -64,8 +72,10 @@ class EnvSettings:
         min_green: Shortest green phase in seconds.
         max_green: Longest green phase in seconds.
         reward: Name of a sumo-rl reward, one of ``REWARDS``.
-        fixed_time: Run the program of the network and ignore the actions.
+        fixed_time: Run the programs of the network and ignore the actions.
         gui: Whether to show the simulation in SUMO-GUI.
+        additional_files: SUMO additional files loaded in every episode, for example the
+            tuned fixed-time programs ``tls.<name>.add.xml`` of a scenario.
     """
 
     num_seconds: int | None = None
@@ -76,12 +86,13 @@ class EnvSettings:
     reward: str = "diff-waiting-time"
     fixed_time: bool = False
     gui: bool = False
+    additional_files: tuple[Path, ...] = ()
 
     def __post_init__(self) -> None:
         """Check that the settings are consistent.
 
         Raises:
-            ValueError: If a value is out of range.
+            ValueError: If a value is out of range or an additional file is missing.
         """
         if self.num_seconds is not None and self.num_seconds <= 0:
             raise ValueError(f"num_seconds must be positive: {self.num_seconds}")
@@ -93,6 +104,9 @@ class EnvSettings:
             raise ValueError("min_green must be positive and not longer than max_green")
         if self.reward not in REWARDS:
             raise ValueError(f"unknown reward {self.reward!r}. Available: {', '.join(REWARDS)}")
+        for path in self.additional_files:
+            if not Path(path).is_file():
+                raise ValueError(f"additional file not found: {path}")
 
 
 def scenario_files(config: Path) -> ScenarioFiles:
@@ -152,6 +166,22 @@ def last_departure(route_file: Path) -> int:
     return int(-(-max(times) // 1))
 
 
+def count_traffic_lights(net_file: Path) -> int:
+    """Count the traffic lights of a SUMO network without starting SUMO.
+
+    Args:
+        net_file: SUMO network.
+
+    Returns:
+        The number of distinct ``tlLogic`` ids.
+    """
+    ids = set()
+    for _, element in ElementTree.iterparse(net_file):
+        if element.tag == "tlLogic":
+            ids.add(element.get("id"))
+    return len(ids)
+
+
 def set_sumo_home() -> None:
     """Point ``SUMO_HOME`` to the ``eclipse-sumo`` package, which sumo-rl requires.
 
@@ -169,19 +199,101 @@ def set_sumo_home() -> None:
     os.environ["SUMO_HOME"] = sumo.SUMO_HOME  # pyright: ignore[reportAttributeAccessIssue]
 
 
+def _no_whitespace(path: str) -> str:
+    """Check a path that goes into the SUMO options of sumo-rl, which splits at whitespace."""
+    if any(character.isspace() for character in path):
+        raise ValueError(f"a path passed to SUMO must not contain whitespace: {path}")
+    return path
+
+
+class _Episodes:
+    """What the single and multi agent environments share: network, routes and episodes.
+
+    Every episode draws one route file, sets its length and seeds SUMO. sumo-rl reads its
+    route file, end time and extra SUMO options when an episode starts, so they are set on
+    the sumo-rl environment right before its ``reset``.
+    """
+
+    def __init__(
+        self,
+        net_file: Path,
+        route_files: Path | Sequence[Path],
+        settings: EnvSettings | None,
+        single_agent: bool,
+        sumo_rl_options: dict[str, Any],
+    ) -> None:
+        self.net_file = Path(net_file)
+        files = [route_files] if isinstance(route_files, Path | str) else list(route_files)
+        self.route_files = [Path(path) for path in files]
+        if not self.route_files:
+            raise ValueError("at least one route file is needed")
+        self.settings = settings or EnvSettings()
+        self.route_file = self.route_files[0]
+        self._rng = np.random.default_rng()
+
+        base_cmd: str | None = sumo_rl_options.pop("additional_sumo_cmd", None)
+        if self.settings.additional_files:
+            paths = [_no_whitespace(str(Path(p).resolve())) for p in self.settings.additional_files]
+            option = f"--additional-files {','.join(paths)}"
+            base_cmd = f"{base_cmd} {option}" if base_cmd else option
+        self._base_sumo_cmd = base_cmd
+
+        set_sumo_home()
+        from sumo_rl import SumoEnvironment
+
+        self.sumo_env = SumoEnvironment(
+            net_file=str(self.net_file),
+            route_file=str(self.route_file),
+            single_agent=single_agent,
+            use_gui=self.settings.gui,
+            num_seconds=self.episode_seconds(self.route_file),
+            delta_time=self.settings.delta_time,
+            yellow_time=self.settings.yellow_time,
+            min_green=self.settings.min_green,
+            max_green=self.settings.max_green,
+            reward_fn=self.settings.reward,
+            fixed_ts=self.settings.fixed_time,
+            sumo_warnings=False,
+            additional_sumo_cmd=base_cmd,
+            **sumo_rl_options,
+        )
+
+    def prepare(self, seed: int | None, options: dict[str, Any] | None) -> int:
+        """Choose the route file of the next episode and return its SUMO seed."""
+        options = options or {}
+        if seed is not None:
+            self._rng = np.random.default_rng(seed)
+        route = options.get("route_file")
+        if route is None:
+            route = self.route_files[int(self._rng.integers(len(self.route_files)))]
+        self.route_file = Path(route)
+
+        sumo_env: Any = self.sumo_env
+        sumo_env._route = str(self.route_file)
+        sumo_env.sim_max_time = sumo_env.begin_time + self.episode_seconds(self.route_file)
+        sumo_env.additional_sumo_cmd = self._sumo_cmd(options.get("tripinfo"))
+        # Without a seed, as during training, every episode still gets its own SUMO seed.
+        return seed if seed is not None else int(self._rng.integers(SUMO_MAX_SEED))
+
+    def episode_seconds(self, route_file: Path) -> int:
+        return self.settings.num_seconds or last_departure(route_file)
+
+    def _sumo_cmd(self, tripinfo: str | Path | None) -> str | None:
+        """Extra SUMO options of an episode."""
+        if tripinfo is None:
+            return self._base_sumo_cmd
+        path = _no_whitespace(str(Path(tripinfo).resolve()))
+        option = f"--tripinfo-output {path} --tripinfo-output.write-unfinished"
+        return f"{self._base_sumo_cmd} {option}" if self._base_sumo_cmd else option
+
+
 class SignalControlEnv(gym.Wrapper):
-    """Single agent signal control on one network, with a route file drawn per episode.
+    """Single agent signal control on a network with one traffic light.
 
     Pass a seed to ``reset`` for a reproducible episode: it chooses the route file and
     seeds SUMO. ``reset(options={"route_file": path})`` runs a given route file instead.
     ``options={"tripinfo": path}`` makes SUMO write the trips of the episode to that file,
     including the vehicles that are still on the way when the episode ends.
-
-    Attributes:
-        net_file: Road network of every episode.
-        route_files: Route files that episodes draw from.
-        settings: Settings of the environment.
-        route_file: Route file of the current episode.
     """
 
     def __init__(
@@ -203,58 +315,39 @@ class SignalControlEnv(gym.Wrapper):
             ValueError: If no route file is given, or the network has no traffic light or
                 more than one.
         """
-        self.net_file = Path(net_file)
-        files = [route_files] if isinstance(route_files, Path | str) else list(route_files)
-        self.route_files = [Path(path) for path in files]
-        if not self.route_files:
-            raise ValueError("at least one route file is needed")
-        self.settings = settings or EnvSettings()
-        self.route_file = self.route_files[0]
-
-        set_sumo_home()
-        from sumo_rl import SumoEnvironment
-
-        env = SumoEnvironment(
-            net_file=str(self.net_file),
-            route_file=str(self.route_file),
-            single_agent=True,
-            use_gui=self.settings.gui,
-            num_seconds=self._episode_seconds(self.route_file),
-            delta_time=self.settings.delta_time,
-            yellow_time=self.settings.yellow_time,
-            min_green=self.settings.min_green,
-            max_green=self.settings.max_green,
-            reward_fn=self.settings.reward,
-            fixed_ts=self.settings.fixed_time,
-            sumo_warnings=False,
-            **sumo_rl_options,
-        )
+        self._episodes = _Episodes(net_file, route_files, settings, True, sumo_rl_options)
+        env = self._episodes.sumo_env
         if len(env.ts_ids) != 1:
             env.close()
             raise ValueError(f"expected one traffic light, found {len(env.ts_ids)}: {env.ts_ids}")
         super().__init__(env)
-        self._base_sumo_cmd = env.additional_sumo_cmd
-        self._rng = np.random.default_rng()
+        self.ts_ids: list[str] = list(env.ts_ids)
+
+    @property
+    def net_file(self) -> Path:
+        """Road network of every episode."""
+        return self._episodes.net_file
+
+    @property
+    def route_files(self) -> list[Path]:
+        """Route files that episodes draw from."""
+        return self._episodes.route_files
+
+    @property
+    def settings(self) -> EnvSettings:
+        """Settings of the environment."""
+        return self._episodes.settings
+
+    @property
+    def route_file(self) -> Path:
+        """Route file of the current episode."""
+        return self._episodes.route_file
 
     def reset(
         self, *, seed: int | None = None, options: dict[str, Any] | None = None
     ) -> tuple[Any, dict[str, Any]]:
         """Start a new episode, see the class docstring for ``seed`` and ``options``."""
-        options = options or {}
-        if seed is not None:
-            self._rng = np.random.default_rng(seed)
-        route = options.get("route_file")
-        if route is None:
-            route = self.route_files[int(self._rng.integers(len(self.route_files)))]
-        self.route_file = Path(route)
-
-        sumo_env: Any = self.env.unwrapped
-        sumo_env._route = str(self.route_file)
-        sumo_env.sim_max_time = sumo_env.begin_time + self._episode_seconds(self.route_file)
-        sumo_env.additional_sumo_cmd = self._sumo_cmd(options.get("tripinfo"))
-        # Without a seed, as during training, every episode still gets its own SUMO seed.
-        sumo_seed = seed if seed is not None else int(self._rng.integers(SUMO_MAX_SEED))
-        return self.env.reset(seed=sumo_seed)
+        return self.env.reset(seed=self._episodes.prepare(seed, options))
 
     def step(self, action: Any) -> tuple[Any, float, bool, bool, dict[str, Any]]:
         """Apply an action. With ``fixed_time`` the action is ignored."""
@@ -262,26 +355,135 @@ class SignalControlEnv(gym.Wrapper):
             action = None
         return self.env.step(action)  # pyright: ignore[reportReturnType]
 
-    def _episode_seconds(self, route_file: Path) -> int:
-        return self.settings.num_seconds or last_departure(route_file)
 
-    def _sumo_cmd(self, tripinfo: str | Path | None) -> str | None:
-        """Extra SUMO options of an episode. sumo-rl splits them at whitespace."""
-        if tripinfo is None:
-            return self._base_sumo_cmd
-        path = str(Path(tripinfo).resolve())
-        if any(character.isspace() for character in path):
-            raise ValueError(f"the tripinfo path must not contain whitespace: {path}")
-        options = f"--tripinfo-output {path} --tripinfo-output.write-unfinished"
-        return f"{self._base_sumo_cmd} {options}" if self._base_sumo_cmd else options
+class MultiSignalControlEnv:
+    """Signal control with one agent per traffic light, for networks such as ``grid-2x2``.
+
+    Every traffic light has its own observation, action and reward, and all of them decide
+    at the same time. Observations, actions and rewards are dicts keyed by the traffic light
+    id. ``reset`` takes the same seed and options as ``SignalControlEnv``.
+
+    All traffic lights must have the same observation and action space, so that one policy
+    can control every one of them (parameter sharing, see ``trafficgen.rl.multi_agent``).
+
+    Attributes:
+        ts_ids: Ids of the traffic lights, sorted.
+        observation_space: Observation space of every traffic light.
+        action_space: Action space of every traffic light.
+        unwrapped: The sumo-rl environment.
+    """
+
+    render_mode = None
+
+    def __init__(
+        self,
+        net_file: Path,
+        route_files: Path | Sequence[Path],
+        settings: EnvSettings | None = None,
+        **sumo_rl_options: Any,
+    ) -> None:
+        """Create the environment and check the network with a first SUMO start.
+
+        Args:
+            net_file: Road network with traffic lights.
+            route_files: One route file, or several to draw from per episode.
+            settings: Environment settings. Defaults to ``EnvSettings()``.
+            **sumo_rl_options: Other arguments of ``sumo_rl.SumoEnvironment``.
+
+        Raises:
+            ValueError: If no route file is given, the network has no traffic light, or the
+                traffic lights differ in their observation or action space.
+        """
+        self._episodes = _Episodes(net_file, route_files, settings, False, sumo_rl_options)
+        env = self._episodes.sumo_env
+        self.unwrapped: Any = env
+        self.ts_ids: list[str] = sorted(env.ts_ids)
+        if not self.ts_ids:
+            env.close()
+            raise ValueError("expected at least one traffic light, found 0")
+        observation_spaces = [env.observation_spaces(ts) for ts in self.ts_ids]
+        action_spaces = [env.action_spaces(ts) for ts in self.ts_ids]
+        if any(space != observation_spaces[0] for space in observation_spaces) or any(
+            space != action_spaces[0] for space in action_spaces
+        ):
+            env.close()
+            raise ValueError("all traffic lights must have the same observation and action space")
+        self.observation_space: gym.spaces.Box = observation_spaces[0]
+        self.action_space: gym.spaces.Discrete = action_spaces[0]
+        self._observations: dict[str, np.ndarray] = {}
+
+    @property
+    def net_file(self) -> Path:
+        """Road network of every episode."""
+        return self._episodes.net_file
+
+    @property
+    def route_files(self) -> list[Path]:
+        """Route files that episodes draw from."""
+        return self._episodes.route_files
+
+    @property
+    def settings(self) -> EnvSettings:
+        """Settings of the environment."""
+        return self._episodes.settings
+
+    @property
+    def route_file(self) -> Path:
+        """Route file of the current episode."""
+        return self._episodes.route_file
+
+    def reset(
+        self, *, seed: int | None = None, options: dict[str, Any] | None = None
+    ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+        """Start a new episode.
+
+        Returns:
+            The observation of every traffic light, and an empty info dict.
+        """
+        result = self.unwrapped.reset(seed=self._episodes.prepare(seed, options))
+        observations = result[0] if isinstance(result, tuple) else result
+        self._observations = {ts: observations[ts] for ts in self.ts_ids}
+        return dict(self._observations), {}
+
+    def step(
+        self, actions: dict[str, int] | None
+    ) -> tuple[dict[str, np.ndarray], dict[str, float], bool, dict[str, Any]]:
+        """Apply one action per traffic light and run until the next decision.
+
+        Args:
+            actions: Next green phase of every traffic light. Ignored with ``fixed_time``.
+
+        Returns:
+            The observation and reward of every traffic light, whether the episode has
+            ended (always at its time limit), and the info of sumo-rl.
+        """
+        if self.settings.fixed_time:
+            actions = None
+        observations, rewards, dones, info = self.unwrapped.step(actions or {})
+        # sumo-rl only reports the lights that decide now. With one delta_time they all do,
+        # but the last observation of a light is kept in case it does not.
+        self._observations.update({ts: observations[ts] for ts in observations})
+        return (
+            dict(self._observations),
+            {ts: float(rewards.get(ts, 0.0)) for ts in self.ts_ids},
+            bool(dones["__all__"]),
+            info,
+        )
+
+    def close(self) -> None:
+        """Stop SUMO."""
+        self.unwrapped.close()
 
 
 def make_env(
     files: ScenarioFiles | Sequence[ScenarioFiles],
     settings: EnvSettings | None = None,
     **sumo_rl_options: Any,
-) -> SignalControlEnv:
+) -> SignalControlEnv | MultiSignalControlEnv:
     """Create a signal control environment from scenario files.
+
+    A network with one traffic light gets a ``SignalControlEnv``. A network with several
+    gets a ``MultiSignalControlEnv``, with one agent per light.
 
     Args:
         files: Files of one scenario or run, or of several runs on the same network.
@@ -292,8 +494,8 @@ def make_env(
         The environment. Call ``close`` when done, to stop SUMO.
 
     Raises:
-        ValueError: If the runs use different networks, or the network does not have
-            exactly one traffic light.
+        ValueError: If the runs use different networks, or the network has no traffic
+            light.
     """
     runs = [files] if isinstance(files, ScenarioFiles) else list(files)
     if not runs:
@@ -301,6 +503,10 @@ def make_env(
     networks = {run.net_file.resolve() for run in runs}
     if len(networks) != 1:
         raise ValueError(f"all runs must use the same network, found {len(networks)}")
-    return SignalControlEnv(
-        runs[0].net_file, [run.route_file for run in runs], settings, **sumo_rl_options
-    )
+    net_file, route_files = runs[0].net_file, [run.route_file for run in runs]
+    lights = count_traffic_lights(net_file)
+    if lights == 0:
+        raise ValueError(f"expected at least one traffic light, found 0 in {net_file.name}")
+    if lights == 1:
+        return SignalControlEnv(net_file, route_files, settings, **sumo_rl_options)
+    return MultiSignalControlEnv(net_file, route_files, settings, **sumo_rl_options)

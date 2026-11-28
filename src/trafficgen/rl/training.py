@@ -36,9 +36,11 @@ from typing import Any
 from stable_baselines3 import DQN, PPO
 from stable_baselines3.common.base_class import BaseAlgorithm
 from stable_baselines3.common.monitor import Monitor
+from stable_baselines3.common.vec_env import VecMonitor
 
-from trafficgen.rl.env import SignalControlEnv
+from trafficgen.rl.env import MultiSignalControlEnv, SignalControlEnv
 from trafficgen.rl.evaluation import Policy
+from trafficgen.rl.multi_agent import SharedPolicyVecEnv
 
 ALGORITHMS: dict[str, type[BaseAlgorithm]] = {"dqn": DQN, "ppo": PPO}
 
@@ -57,7 +59,7 @@ DEFAULT_HYPERPARAMETERS: dict[str, dict[str, Any]] = {
 
 def train_agent(
     algorithm: str,
-    env: SignalControlEnv,
+    env: SignalControlEnv | MultiSignalControlEnv,
     total_timesteps: int,
     output_dir: str | Path,
     seed: int = 0,
@@ -67,8 +69,10 @@ def train_agent(
 
     Args:
         algorithm: ``dqn`` or ``ppo``.
-        env: The environment to train in. It is closed at the end.
-        total_timesteps: Number of decisions to train on.
+        env: The environment to train in. With several traffic lights, one policy learns
+            from all of them, see ``trafficgen.rl.multi_agent``. It is closed at the end.
+        total_timesteps: Number of decisions to train on, over all traffic lights: four
+            lights that decide once count as four.
         output_dir: Directory of the agent. It is created if needed.
         seed: Seed of the network, the exploration and the training episodes.
         hyperparameters: Changes to ``DEFAULT_HYPERPARAMETERS`` of the algorithm, as
@@ -88,9 +92,15 @@ def train_agent(
     output.mkdir(parents=True, exist_ok=True)
     parameters = {**DEFAULT_HYPERPARAMETERS[algorithm], **(hyperparameters or {})}
 
-    monitored = Monitor(env, str(output / "monitor.csv"))
-    try:
+    monitored: Any
+    if isinstance(env, MultiSignalControlEnv):
+        # One policy for every light; monitor.csv gets one row per light and episode.
+        monitored = VecMonitor(SharedPolicyVecEnv(env), str(output / "monitor.csv"))
+        monitored.seed(seed)
+    else:
+        monitored = Monitor(env, str(output / "monitor.csv"))
         monitored.reset(seed=seed)
+    try:
         model = ALGORITHMS[algorithm]("MlpPolicy", monitored, seed=seed, verbose=0, **parameters)
         started = time.perf_counter()
         model.learn(total_timesteps=total_timesteps)
@@ -104,6 +114,7 @@ def train_agent(
         "total_timesteps": total_timesteps,
         "seed": seed,
         "hyperparameters": parameters,
+        "traffic_lights": list(env.ts_ids),
         "net_file": str(env.net_file),
         "route_files": [str(path) for path in env.route_files],
         "env_settings": asdict(env.settings),

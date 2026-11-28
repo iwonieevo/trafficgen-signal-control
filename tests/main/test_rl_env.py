@@ -7,7 +7,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from trafficgen.rl.env import EnvSettings, last_departure, scenario_files, set_sumo_home
+from trafficgen.rl.env import (
+    EnvSettings,
+    count_traffic_lights,
+    last_departure,
+    scenario_files,
+    set_sumo_home,
+)
 
 SCENARIOS_DIR = Path(__file__).parents[2] / "scenarios"
 
@@ -99,3 +105,20 @@ def test_set_sumo_home_reports_a_missing_installation(monkeypatch):
     monkeypatch.setitem(sys.modules, "sumo", None)
     with pytest.raises(RuntimeError, match="SUMO not found"):
         set_sumo_home()
+
+
+@pytest.mark.parametrize(
+    ("scenario", "lights"),
+    [("hello-world/hello.net.xml", 0), ("single-intersection/intersection.net.xml", 1)],
+)
+def test_count_traffic_lights(scenario, lights):
+    assert count_traffic_lights(SCENARIOS_DIR / scenario) == lights
+
+
+def test_count_traffic_lights_of_the_grid():
+    assert count_traffic_lights(SCENARIOS_DIR / "grid-2x2" / "grid.net.xml") == 4
+
+
+def test_settings_require_existing_additional_files(tmp_path):
+    with pytest.raises(ValueError, match="additional file not found"):
+        EnvSettings(additional_files=(tmp_path / "tls.fixed.add.xml",))

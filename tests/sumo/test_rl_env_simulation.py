@@ -9,7 +9,15 @@ import numpy as np
 import pytest
 from gymnasium.utils.env_checker import check_env
 
-from trafficgen.rl import EnvSettings, evaluate, make_env, run_episode, scenario_files, summarize
+from trafficgen.rl import (
+    EnvSettings,
+    SignalControlEnv,
+    evaluate,
+    make_env,
+    run_episode,
+    scenario_files,
+    summarize,
+)
 from trafficgen.rl.training import load_agent, train_agent
 
 REPO_ROOT = Path(__file__).parents[2]
@@ -107,12 +115,13 @@ def test_episodes_draw_from_several_route_files(tmp_path):
 
 def test_network_without_traffic_light_is_rejected():
     hello = scenario_files(SCENARIOS_DIR / "hello-world" / "hello.sumocfg")
-    with pytest.raises(ValueError, match="expected one traffic light, found 0"):
+    with pytest.raises(ValueError, match="expected at least one traffic light, found 0"):
         make_env(hello)
 
 
 def test_fixed_time_follows_the_program_of_the_network():
     environment = make_env(INTERSECTION, EnvSettings(num_seconds=120, fixed_time=True))
+    assert isinstance(environment, SignalControlEnv)
     try:
         environment.reset(seed=0)
         states = []
@@ -206,3 +215,25 @@ def test_scripts_train_and_evaluate(tmp_path):
     assert evaluation.returncode == 0, evaluation.stderr
     assert "ppo-test" in evaluation.stdout
     assert output.read_text().count("\n") == 4
+
+
+def test_fixed_time_runs_the_program_of_an_additional_file(tmp_path):
+    program = tmp_path / "tls.short.add.xml"
+    program.write_text(
+        '<additional><tlLogic id="J0" type="static" programID="short" offset="0">'
+        '<phase duration="10" state="GGgrrrGGgrrr"/><phase duration="3" state="yyyrrryyyrrr"/>'
+        '<phase duration="10" state="rrrGGgrrrGGg"/><phase duration="3" state="rrryyyrrryyy"/>'
+        "</tlLogic></additional>",
+        encoding="utf-8",
+    )
+    settings = EnvSettings(num_seconds=120, fixed_time=True, additional_files=(program,))
+    environment = make_env(INTERSECTION, settings)
+    try:
+        environment.reset(seed=0)
+        for _ in range(3):  # 15 s: past the 10 s green of the file, within the 42 s of the network.
+            environment.step(None)
+        sumo = environment.unwrapped.sumo  # pyright: ignore[reportAttributeAccessIssue]
+        assert sumo.trafficlight.getProgram("J0") == "short"
+        assert sumo.trafficlight.getRedYellowGreenState("J0") == "rrrGGgrrrGGg"
+    finally:
+        environment.close()

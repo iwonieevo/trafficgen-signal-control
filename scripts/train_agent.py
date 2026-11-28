@@ -29,7 +29,7 @@ def main() -> None:
         "--hyperparameters",
         type=json.loads,
         default={},
-        help='changes to the default hyperparameters as JSON, e.g. \'{"learning_rate": 0.0005}\'',
+        help="changes to the default hyperparameters as JSON, e.g. '{\"learning_rate\": 0.0005}'",
     )
     parser.add_argument(
         "--output-dir",

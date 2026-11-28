@@ -26,7 +26,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from trafficgen.rl.env import SignalControlEnv
+from trafficgen.rl.env import MultiSignalControlEnv, SignalControlEnv
 
 Policy = Callable[[np.ndarray], Any]
 """Chooses an action for an observation."""
@@ -64,7 +64,7 @@ def read_tripinfo(path: Path) -> dict[str, float]:
 
 
 def run_episode(
-    env: SignalControlEnv,
+    env: SignalControlEnv | MultiSignalControlEnv,
     policy: Policy | None,
     seed: int,
     route_file: Path | None = None,
@@ -72,14 +72,16 @@ def run_episode(
     """Run one episode and measure it.
 
     Args:
-        env: The environment. With ``fixed_time`` the policy is not used.
+        env: The environment. With ``fixed_time`` the policy is not used. With several
+            traffic lights, the policy chooses the action of each light from its own
+            observation.
         policy: Chooses the actions. ``None`` takes random actions, seeded with ``seed``.
         seed: Seed of the episode: it chooses the route file and seeds SUMO.
         route_file: Route file to run, instead of drawing one.
 
     Returns:
-        The trip measures of ``read_tripinfo``, the number of decisions and the total
-        reward.
+        The trip measures of ``read_tripinfo``, the number of decisions (of one light)
+        and the total reward of all lights.
     """
     if policy is None:
         env.action_space.seed(seed)
@@ -92,13 +94,10 @@ def run_episode(
         options: dict[str, Any] = {"tripinfo": tripinfo}
         if route_file is not None:
             options["route_file"] = route_file
-        observation, _ = env.reset(seed=seed, options=options)
-        decisions, total_reward, done = 0, 0.0, False
-        while not done:
-            observation, reward, terminated, truncated, _ = env.step(choose(observation))
-            decisions += 1
-            total_reward += float(reward)
-            done = terminated or truncated
+        if isinstance(env, MultiSignalControlEnv):
+            decisions, total_reward = _run_multi_agent(env, choose, seed, options)
+        else:
+            decisions, total_reward = _run_single_agent(env, choose, seed, options)
         # SUMO writes the last trips when it stops.
         env.unwrapped.close()
         result = read_tripinfo(tripinfo)
@@ -107,8 +106,34 @@ def run_episode(
     return result
 
 
+def _run_single_agent(
+    env: SignalControlEnv, choose: Policy, seed: int, options: dict[str, Any]
+) -> tuple[int, float]:
+    observation, _ = env.reset(seed=seed, options=options)
+    decisions, total_reward, done = 0, 0.0, False
+    while not done:
+        observation, reward, terminated, truncated, _ = env.step(choose(observation))
+        decisions += 1
+        total_reward += float(reward)
+        done = terminated or truncated
+    return decisions, total_reward
+
+
+def _run_multi_agent(
+    env: MultiSignalControlEnv, choose: Policy, seed: int, options: dict[str, Any]
+) -> tuple[int, float]:
+    observations, _ = env.reset(seed=seed, options=options)
+    decisions, total_reward, done = 0, 0.0, False
+    while not done:
+        actions = {ts: choose(observations[ts]) for ts in env.ts_ids}
+        observations, rewards, done, _ = env.step(actions)
+        decisions += 1
+        total_reward += sum(rewards.values())
+    return decisions, total_reward
+
+
 def evaluate(
-    controllers: Mapping[str, tuple[SignalControlEnv, Policy | None]],
+    controllers: Mapping[str, tuple[SignalControlEnv | MultiSignalControlEnv, Policy | None]],
     seeds: Sequence[int],
     route_files: Sequence[Path] | None = None,
 ) -> pd.DataFrame:

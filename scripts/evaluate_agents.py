@@ -12,15 +12,16 @@ import pandas as pd
 from run_sumo import find_config
 
 from trafficgen.rl import EnvSettings, evaluate, make_env, scenario_files, summarize
-from trafficgen.rl.env import SignalControlEnv
+from trafficgen.rl.env import MultiSignalControlEnv, SignalControlEnv
 from trafficgen.rl.evaluation import Policy
 
 BASELINES = ("fixed", "random")
+Environment = SignalControlEnv | MultiSignalControlEnv
 
 
 def build_controllers(
     controllers: list[str], runs, settings: EnvSettings
-) -> dict[str, tuple[SignalControlEnv, Policy | None]]:
+) -> dict[str, tuple[Environment, Policy | None]]:
     """Create the environment and policy of every controller.
 
     Args:
@@ -31,7 +32,7 @@ def build_controllers(
     Returns:
         Name of each controller with its environment and policy.
     """
-    built: dict[str, tuple[SignalControlEnv, Policy | None]] = {}
+    built: dict[str, tuple[Environment, Policy | None]] = {}
     for controller in controllers:
         if controller == "fixed":
             built["fixed"] = (make_env(runs, replace(settings, fixed_time=True)), None)
@@ -59,15 +60,21 @@ def main() -> None:
     )
     parser.add_argument("--seeds", type=int, nargs="+", default=[1000, 1001, 1002])
     parser.add_argument("--seconds", type=int, help="episode length, default: last departure")
+    parser.add_argument(
+        "--additional",
+        type=Path,
+        nargs="+",
+        default=[],
+        help="SUMO additional files, for example tuned fixed-time programs tls.<name>.add.xml",
+    )
     parser.add_argument("--output", type=Path, help="CSV file for the results of every episode")
     args = parser.parse_args()
 
     runs = [scenario_files(find_config(traffic)) for traffic in args.traffic]
-    controllers = build_controllers(args.controllers, runs, EnvSettings(num_seconds=args.seconds))
+    settings = EnvSettings(num_seconds=args.seconds, additional_files=tuple(args.additional))
+    controllers = build_controllers(args.controllers, runs, settings)
     try:
-        results = evaluate(
-            controllers, args.seeds, route_files=[run.route_file for run in runs]
-        )
+        results = evaluate(controllers, args.seeds, route_files=[run.route_file for run in runs])
     finally:
         for env, _ in controllers.values():
             env.close()

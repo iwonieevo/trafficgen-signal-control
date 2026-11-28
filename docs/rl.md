@@ -28,6 +28,13 @@ uv run python scripts/train_agent.py scenarios/single-intersection/runs/train-x2
 uv run python scripts/evaluate_agents.py scenarios/single-intersection/runs/test-x20-*/sumo/run.sumocfg --controllers fixed random models/single-intersection/dqn-x20 models/single-intersection/ppo-x20 --seeds 1000 1001 1002 --output results/single-intersection-x20.csv
 ```
 
+Watch a controller in SUMO-GUI. `--delay` is in milliseconds per simulated second; raise it to follow the switching of the lights:
+
+```bash
+uv run python scripts/watch_agent.py scenarios/single-intersection/runs/test-x20-0410-10/sumo/run.sumocfg models/single-intersection/dqn-x20 --seconds 600 --delay 50
+uv run python scripts/watch_agent.py scenarios/single-intersection/runs/test-x20-0410-10/sumo/run.sumocfg fixed --seconds 600
+```
+
 A scenario name such as `single-intersection` can be used instead of the `.sumocfg` files, which runs its small fixed demand. `models/` and `results/` are ignored by git.
 
 | Script | Options |
@@ -114,5 +121,5 @@ Trained agents choose the most likely action. `fixed` is the program of the netw
 | `src/trafficgen/rl/env.py` | The environment, settings, and reading the scenario files |
 | `src/trafficgen/rl/training.py` | DQN and PPO, their default hyperparameters, saving and loading agents |
 | `src/trafficgen/rl/evaluation.py` | Running episodes, reading the trips, comparing and summarizing controllers |
-| `scripts/train_agent.py`, `scripts/evaluate_agents.py` | Training and evaluation from the command line |
+| `scripts/train_agent.py`, `scripts/evaluate_agents.py`, `scripts/watch_agent.py` | Training, evaluation and watching a controller in SUMO-GUI from the command line |
 | `tests/main/test_rl_*.py`, `tests/sumo/test_rl_env_simulation.py` | Tests without and with SUMO, including short training of both algorithms |

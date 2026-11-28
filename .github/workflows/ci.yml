@@ -12,8 +12,8 @@ jobs:
       - uses: astral-sh/setup-uv@v10.3.3
         with:
           enable-cache: true
-      # Only the dev group: SUMO and other heavy dependencies are not needed here.
-      - run: uv sync --locked --no-default-groups --group dev
+      # The rl group is light and lets pyright check the RL code. SUMO itself is not needed here.
+      - run: uv sync --locked --no-default-groups --group dev --group rl
       - run: uv run --no-sync ruff check .
       - run: uv run --no-sync pyright
       - run: uv run --no-sync pytest tests/main

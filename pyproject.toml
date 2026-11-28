@@ -29,9 +29,13 @@ notebook = [
     "matplotlib>=3.11.2",
     "statsmodels>=0.15.0",
 ]
+rl = [
+    "gymnasium>=1.4.0",
+    "sumo-rl>=1.4.5",
+]
 
 [tool.uv]
-default-groups = ["dev", "sumo", "notebook"]
+default-groups = ["dev", "sumo", "notebook", "rl"]
 
 [tool.uv.build-backend]
 module-name = "trafficgen"

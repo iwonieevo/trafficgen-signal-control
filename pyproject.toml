@@ -31,11 +31,23 @@ notebook = [
 ]
 rl = [
     "gymnasium>=1.4.0",
+    "stable-baselines3>=2.9.2",
     "sumo-rl>=1.4.5",
+    "torch>=2.15.0",
 ]
 
 [tool.uv]
 default-groups = ["dev", "sumo", "notebook", "rl"]
+
+# CPU builds of PyTorch: the agents are small networks, and SUMO is the slow part of
+# training. The default Linux wheels would add several GB of CUDA libraries.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
 
 [tool.uv.build-backend]
 module-name = "trafficgen"

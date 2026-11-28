@@ -1,5 +1,6 @@
-"""Run the signal control environment in the real SUMO simulator."""
+"""Run the signal control environment, the baselines and short training in SUMO."""
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -8,22 +9,24 @@ import numpy as np
 import pytest
 from gymnasium.utils.env_checker import check_env
 
-from trafficgen.rl_env import EnvSettings, make_env, scenario_files
+from trafficgen.rl import EnvSettings, evaluate, make_env, run_episode, scenario_files, summarize
+from trafficgen.rl.training import load_agent, train_agent
 
 REPO_ROOT = Path(__file__).parents[2]
-SCENARIOS_DIR = REPO_ROOT / "sumo" / "scenarios"
+SCENARIOS_DIR = REPO_ROOT / "scenarios"
 INTERSECTION = scenario_files(SCENARIOS_DIR / "single-intersection" / "intersection.sumocfg")
+SHORT = EnvSettings(num_seconds=120)
 
 
 @pytest.fixture
 def env():
     """A short episode of the single intersection: 120 s, so 24 decisions."""
-    environment = make_env(INTERSECTION, EnvSettings(num_seconds=120))
+    environment = make_env(INTERSECTION, SHORT)
     yield environment
     environment.close()
 
 
-def rollout(env, seed: int) -> tuple[list[np.ndarray], list[float], int]:
+def rollout(env, seed: int) -> tuple[list[np.ndarray], list[float]]:
     """Run one episode with seeded random actions."""
     observation, _ = env.reset(seed=seed)
     env.action_space.seed(seed)
@@ -33,9 +36,25 @@ def rollout(env, seed: int) -> tuple[list[np.ndarray], list[float], int]:
         assert not terminated
         observations.append(observation)
         rewards.append(reward)
-    return observations, rewards, len(rewards)
+    return observations, rewards
 
 
+def write_routes(path: Path, vehicles_per_hour: int) -> Path:
+    """Straight-through routes of the single intersection with a given volume."""
+    flows = "".join(
+        f'<flow id="{name}" route="{name}" begin="0" end="120" vehsPerHour="{vehicles_per_hour}"/>'
+        for name in ("north_south", "east_west")
+    )
+    path.write_text(
+        '<routes><route id="north_south" edges="-E0 E3"/><route id="east_west" edges="-E1 E2"/>'
+        f"{flows}</routes>",
+        encoding="utf-8",
+    )
+    return path
+
+
+# The checker warns about any wrapper; this one only chooses the route file per episode.
+@pytest.mark.filterwarnings("ignore:.*different from the unwrapped version")
 def test_env_follows_the_gymnasium_api(env):
     check_env(env, skip_render_check=True)
 
@@ -48,13 +67,13 @@ def test_env_has_one_action_per_green_phase(env):
 
 
 def test_episode_ends_after_num_seconds(env):
-    _, _, steps = rollout(env, seed=0)
-    assert steps == 120 // EnvSettings().delta_time
+    _, rewards = rollout(env, seed=0)
+    assert len(rewards) == 120 // SHORT.delta_time
 
 
 def test_same_seed_gives_the_same_episode(env):
-    first_observations, first_rewards, _ = rollout(env, seed=3)
-    second_observations, second_rewards, _ = rollout(env, seed=3)
+    first_observations, first_rewards = rollout(env, seed=3)
+    second_observations, second_rewards = rollout(env, seed=3)
     np.testing.assert_array_equal(first_observations, second_observations)
     assert first_rewards == second_rewards
 
@@ -62,7 +81,26 @@ def test_same_seed_gives_the_same_episode(env):
 def test_default_episode_lasts_until_the_last_departure():
     environment = make_env(INTERSECTION)
     try:
-        assert environment.sim_max_time == 600  # pyright: ignore[reportAttributeAccessIssue]
+        environment.reset(seed=0)
+        assert environment.unwrapped.sim_max_time == 600  # pyright: ignore[reportAttributeAccessIssue]
+    finally:
+        environment.close()
+
+
+def test_episodes_draw_from_several_route_files(tmp_path):
+    light = write_routes(tmp_path / "light.rou.xml", 60)
+    heavy = write_routes(tmp_path / "heavy.rou.xml", 600)
+    runs = [INTERSECTION.__class__(INTERSECTION.net_file, path) for path in (light, heavy)]
+    environment = make_env(runs, SHORT)
+    try:
+        drawn = set()
+        for seed in range(8):
+            environment.reset(seed=seed)
+            drawn.add(environment.route_file)
+        assert drawn == {light, heavy}
+        result = run_episode(environment, None, seed=0, route_file=heavy)
+        assert environment.route_file == heavy
+        assert result["vehicles"] == 40
     finally:
         environment.close()
 
@@ -73,12 +111,98 @@ def test_network_without_traffic_light_is_rejected():
         make_env(hello)
 
 
-def test_script_runs_an_episode():
-    result = subprocess.run(
-        [sys.executable, str(REPO_ROOT / "scripts" / "run_rl_env.py"), "single-intersection"],
+def test_fixed_time_follows_the_program_of_the_network():
+    environment = make_env(INTERSECTION, EnvSettings(num_seconds=120, fixed_time=True))
+    try:
+        environment.reset(seed=0)
+        states = []
+        for _ in range(12):  # 60 s: the first green phase of the network lasts 42 s.
+            environment.step(1)
+            sumo = environment.unwrapped.sumo  # pyright: ignore[reportAttributeAccessIssue]
+            states.append(sumo.trafficlight.getRedYellowGreenState("J0"))
+        assert states[0] == "GGgrrrGGgrrr"
+        assert "yyyrrryyyrrr" in states
+    finally:
+        environment.close()
+
+
+def test_evaluate_runs_every_controller_on_the_same_episodes():
+    fixed = make_env(INTERSECTION, EnvSettings(num_seconds=120, fixed_time=True))
+    random = make_env(INTERSECTION, SHORT)
+    try:
+        results = evaluate({"fixed": (fixed, None), "random": (random, None)}, seeds=[0, 1])
+    finally:
+        fixed.close()
+        random.close()
+    assert list(results["controller"]) == ["fixed", "fixed", "random", "random"]
+    assert (results["decisions"] == 24).all()
+    # All vehicles that departed are counted, including those still on the way.
+    assert (results["vehicles"] >= 30).all()
+    assert summarize(results)["episodes"].tolist() == [2, 2]
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "hyperparameters"),
+    [("dqn", {}), ("ppo", {"n_steps": 24, "batch_size": 24})],
+)
+def test_trained_agent_is_saved_and_loaded(tmp_path, algorithm, hyperparameters):
+    environment = make_env(INTERSECTION, SHORT)
+    model_file = train_agent(algorithm, environment, 48, tmp_path, 0, hyperparameters)
+
+    info = json.loads((tmp_path / "training.json").read_text())
+    assert info["algorithm"] == algorithm
+    assert (tmp_path / "monitor.csv").is_file()
+
+    _, policy = load_agent(model_file)
+    environment = make_env(INTERSECTION, SHORT)
+    try:
+        result = run_episode(environment, policy, seed=0)
+        again = run_episode(environment, policy, seed=0)
+    finally:
+        environment.close()
+    assert result["decisions"] == 24
+    assert result == again
+
+
+def test_scripts_train_and_evaluate(tmp_path):
+    agent = tmp_path / "ppo-test"
+    scripts = REPO_ROOT / "scripts"
+    train = subprocess.run(
+        [
+            sys.executable,
+            str(scripts / "train_agent.py"),
+            "single-intersection",
+            "--algorithm=ppo",
+            "--timesteps=24",
+            "--seconds=120",
+            '--hyperparameters={"n_steps": 24, "batch_size": 24}',
+            f"--output-dir={agent}",
+        ],
         capture_output=True,
         text=True,
         check=False,
     )
-    assert result.returncode == 0, result.stderr
-    assert "episode 0: decisions=120.00," in result.stdout
+    assert train.returncode == 0, train.stderr
+
+    output = tmp_path / "results.csv"
+    evaluation = subprocess.run(
+        [
+            sys.executable,
+            str(scripts / "evaluate_agents.py"),
+            "single-intersection",
+            "--controllers",
+            "fixed",
+            "random",
+            str(agent),
+            "--seeds",
+            "0",
+            "--seconds=120",
+            f"--output={output}",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert evaluation.returncode == 0, evaluation.stderr
+    assert "ppo-test" in evaluation.stdout
+    assert output.read_text().count("\n") == 4

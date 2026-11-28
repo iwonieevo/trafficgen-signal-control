@@ -7,9 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from trafficgen.rl_env import EnvSettings, last_departure, scenario_files, set_sumo_home
+from trafficgen.rl.env import EnvSettings, last_departure, scenario_files, set_sumo_home
 
-SCENARIOS_DIR = Path(__file__).parents[2] / "sumo" / "scenarios"
+SCENARIOS_DIR = Path(__file__).parents[2] / "scenarios"
 
 
 def write(path: Path, text: str) -> Path:

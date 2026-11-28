@@ -12,7 +12,7 @@ jobs:
       - uses: astral-sh/setup-uv@v10.3.3
         with:
           enable-cache: true
-      # The rl group is light and lets pyright check the RL code. SUMO itself is not needed here.
+      # The rl group lets pyright and the tests check the RL code. PyTorch is a CPU build; SUMO is not needed.
       - run: uv sync --locked --no-default-groups --group dev --group rl
       - run: uv run --no-sync ruff check .
       - run: uv run --no-sync pyright

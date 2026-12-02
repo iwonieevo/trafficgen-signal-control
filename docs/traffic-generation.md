@@ -174,7 +174,7 @@ Two things in the network flows have no equivalent in this input:
 
 ### How close the simulation gets to the counts
 
-The traffic through a junction in the simulation is the number of vehicles that leave the roads ending at it. With the Kaggle data on the grid for one day (`notebooks/traffic_generation.ipynb`), the simulated daily totals are within 5% of the requested ones at every junction. Hour by hour they differ, because departures and turns are random and vehicles take some time to reach a junction. With `uniform` departures, J1, where almost all traffic enters, matches within one vehicle per hour on average; the quieter junctions still vary, because their traffic comes from their neighbours through random turns. `tests/sumo/test_generated_traffic.py` checks these bounds with SUMO.
+The traffic through a junction in the simulation is the number of vehicles that leave the roads ending at it. With the Kaggle data on the grid for one day (`notebooks/traffic_generation.ipynb`), the simulated daily totals are within 4% of the requested ones at J1 to J3, and J4, the quietest junction with 136 vehicles a day, gets 7 more (5%). Hour by hour they differ, because departures and turns are random and vehicles take some time to reach a junction. With `uniform` departures, J1, where almost all traffic enters, matches within one vehicle per hour on average; the quieter junctions still vary, because their traffic comes from their neighbours through random turns. `tests/sumo/test_generated_traffic.py` checks these bounds with SUMO.
 
 ## Code
 

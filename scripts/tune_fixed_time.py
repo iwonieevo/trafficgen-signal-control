@@ -2,11 +2,13 @@
 
 The programs keep the phases of the network and get new green times, one cycle length for
 all junctions and, unless switched off, offsets from the SUMO tool tlsCoordinator.py. They
-are written as an additional file that scripts/run_sumo.py loads with --controller.
+are written to controllers/<name>/ of the scenario, as programs.add.xml with tuning.json,
+and run with: uv run python scripts/simulate.py <run> --controller <name>.
 The method and its limits are described in docs/sumo.md.
 """
 
 import argparse
+import json
 import math
 import os
 import subprocess
@@ -17,6 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pandas as pd
+
+from trafficgen.scenarios import new_controller_dir
 
 SATURATION_FLOW_VPH = 1580.0
 LOST_TIME_S = 3.3
@@ -337,14 +341,13 @@ def coordinate(
 
 
 def main() -> None:
-    """Tune the programs for a run and write them next to the network of its scenario."""
+    """Tune the programs for a run and write them to the controllers of its scenario."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path, help="directory of a run of the traffic generator")
-    parser.add_argument("--name", required=True, help="id of the programs, for example fixed-x12")
-    parser.add_argument("--hour", help="design hour as in flows/turn_flows.csv (default: busiest)")
     parser.add_argument(
-        "--output", type=Path, help="file to write (default: tls.<name>.add.xml of the scenario)"
+        "--name", required=True, help="name of the controller, for example fixed-x12"
     )
+    parser.add_argument("--hour", help="design hour as in flows/turn_flows.csv (default: busiest)")
     parser.add_argument("--saturation-flow", type=float, default=SATURATION_FLOW_VPH)
     parser.add_argument("--lost-time", type=float, default=LOST_TIME_S)
     parser.add_argument("--min-green", type=int, default=MIN_GREEN_S)
@@ -379,7 +382,11 @@ def main() -> None:
     if not args.no_offsets:
         programs = coordinate(programs, args.name, net_file, route_file)
 
-    output = args.output or net_file.parent / f"tls.{args.name}.add.xml"
+    try:
+        directory = new_controller_dir(net_file, args.name)
+    except ValueError as error:
+        sys.exit(str(error))
+    output = directory / "programs.add.xml"
     comment = (
         f"Fixed-time programs from scripts/tune_fixed_time.py, design hour {hour}, "
         f"saturation flow {args.saturation_flow:g} veh/h, lost time {args.lost_time:g} s per "
@@ -387,12 +394,24 @@ def main() -> None:
         "See docs/sumo.md."
     )
     write_programs(output, programs, args.name, comment)
+    tuning = {
+        "method": "webster",
+        "run": args.run.resolve().as_posix(),
+        "design_hour": str(hour),
+        "cycle_s": programs[0].cycle,
+        "saturation_flow_vph": args.saturation_flow,
+        "lost_time_s": args.lost_time,
+        "min_green_s": args.min_green,
+        "max_cycle_s": args.max_cycle,
+        "offsets": not args.no_offsets,
+    }
+    (directory / "tuning.json").write_text(json.dumps(tuning, indent=2) + "\n")
 
     print(f"design hour {hour}, cycle {programs[0].cycle} s")
     for program in programs:
         greens = ", ".join(f"{phase.duration} s" for phase in program.phases if phase.approaches)
         print(f"  {program.junction}: green {greens}, offset {program.offset:g} s")
-    print(f"written to {output}")
+    print(f"written to {directory}")
 
 
 if __name__ == "__main__":

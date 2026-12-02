@@ -173,36 +173,38 @@ def test_trained_agent_is_saved_and_loaded(tmp_path, algorithm, hyperparameters)
     assert result == again
 
 
-def test_scripts_train_and_evaluate(tmp_path):
-    agent = tmp_path / "ppo-test"
+def test_scripts_train_and_evaluate(tmp_path, scenario_copy):
+    # A copy of the scenario, so the agent is saved to its controllers and not the repository.
+    config = str(scenario_copy("single-intersection") / "intersection.sumocfg")
     scripts = REPO_ROOT / "scripts"
     train = subprocess.run(
         [
             sys.executable,
             str(scripts / "train_agent.py"),
-            "single-intersection",
+            config,
             "--algorithm=ppo",
             "--timesteps=24",
             "--seconds=120",
             '--hyperparameters={"n_steps": 24, "batch_size": 24}',
-            f"--output-dir={agent}",
+            "--name=ppo-test",
         ],
         capture_output=True,
         text=True,
         check=False,
     )
     assert train.returncode == 0, train.stderr
+    assert (Path(config).parent / "controllers" / "ppo-test" / "model.zip").is_file()
 
     output = tmp_path / "results.csv"
     evaluation = subprocess.run(
         [
             sys.executable,
             str(scripts / "evaluate_agents.py"),
-            "single-intersection",
+            config,
             "--controllers",
-            "fixed",
+            "network",
             "random",
-            str(agent),
+            "ppo-test",
             "--seeds",
             "0",
             "--seconds=120",

@@ -39,9 +39,11 @@ Download the Kaggle data first, as described in the README. Then, from the repos
 # Counts, flows and SUMO input for one week of the grid, in scenarios/grid-2x2/runs/week-14/.
 uv run python scripts/generate_traffic.py --config scenarios/grid-2x2/scenario.toml --start 2017-04-03T00:00 --end 2017-04-10T00:00 --seed 42 --run week-14
 
-# Run it in SUMO, headless or with --gui.
-uv run python scripts/run_sumo.py scenarios/grid-2x2/runs/week-14/sumo/run.sumocfg --gui
+# Simulate it with the signal programs of the network.
+uv run python scripts/simulate.py scenarios/grid-2x2/runs/week-14
 ```
+
+Simulating a run, with any controller, headless or in sumo-gui, is described in [simulation.md](simulation.md).
 
 | Option | Meaning |
 |---|---|
@@ -63,6 +65,7 @@ A run directory holds:
 | `sumo/routes.rou.xml` | Every vehicle with its departure time and route |
 | `sumo/run.sumocfg` | The network of the scenario with the routes, ready to run |
 | `run.json` | Config, time range, seed, scale, departures and number of vehicles |
+| `sim/` | Simulations of the run, one directory per controller and SUMO seed, written by `scripts/simulate.py` (see [simulation.md](simulation.md)) |
 
 Each step also has its own script, which takes any input and output path:
 

@@ -1,50 +1,58 @@
-"""Compare traffic light controllers on the same traffic: fixed-time, random and trained agents.
+"""Compare traffic light controllers on the same traffic: network programs, tuned programs,
+random actions and trained agents.
 
 Every controller runs one episode per seed and route file. The table shows the mean per
-vehicle over the episodes, measured from the trips SUMO writes.
+vehicle over the episodes, measured from the trips SUMO writes. Controllers are named as in
+simulate.py: network, random, or a controller in controllers/ of the scenario. Described
+in docs/rl.md.
 """
 
 import argparse
+import sys
 from dataclasses import replace
 from pathlib import Path
 
 import pandas as pd
-from run_sumo import find_config
 
-from trafficgen.rl import EnvSettings, evaluate, make_env, scenario_files, summarize
+from trafficgen.control import controller_settings, find_controller
+from trafficgen.rl import evaluate, make_env, scenario_files, summarize
 from trafficgen.rl.env import MultiSignalControlEnv, SignalControlEnv
 from trafficgen.rl.evaluation import Policy
+from trafficgen.scenarios import find_config
 
-BASELINES = ("fixed", "random")
 Environment = SignalControlEnv | MultiSignalControlEnv
 
 
 def build_controllers(
-    controllers: list[str], runs, settings: EnvSettings
+    names: list[str], runs, seconds: int | None
 ) -> dict[str, tuple[Environment, Policy | None]]:
     """Create the environment and policy of every controller.
 
     Args:
-        controllers: ``fixed``, ``random``, or the directory or ``model.zip`` of an agent.
-        runs: Scenario files of the traffic.
-        settings: Environment settings shared by all controllers.
+        names: Names of the controllers, see ``trafficgen.control.find_controller``.
+        runs: Scenario files of the traffic, all on one network.
+        seconds: Episode length, or None for the last departure of each route file.
 
     Returns:
         Name of each controller with its environment and policy.
+
+    Raises:
+        ValueError: If a controller does not exist or an agent does not fit the network.
     """
     built: dict[str, tuple[Environment, Policy | None]] = {}
-    for controller in controllers:
-        if controller == "fixed":
-            built["fixed"] = (make_env(runs, replace(settings, fixed_time=True)), None)
-        elif controller == "random":
-            built["random"] = (make_env(runs, settings), None)
-        else:
-            from trafficgen.rl.training import load_agent
-
-            path = Path(controller)
-            name = path.parent.name if path.suffix == ".zip" else path.name
-            _, policy = load_agent(path)
-            built[name] = (make_env(runs, settings), policy)
+    try:
+        for name in names:
+            controller = find_controller(name, runs[0].net_file)
+            settings, policy, lights = controller_settings(controller)
+            settings = replace(settings, num_seconds=seconds)
+            env = make_env(runs, settings, additional_sumo_cmd="--no-step-log")
+            built[name] = (env, policy)
+            if lights is not None and lights != list(env.ts_ids):
+                raise ValueError(f"agent {name} was trained for the traffic lights {lights}")
+    except ValueError:
+        for env, _ in built.values():
+            env.close()
+        raise
     return built
 
 
@@ -55,26 +63,21 @@ def main() -> None:
     parser.add_argument(
         "--controllers",
         nargs="+",
-        default=list(BASELINES),
-        help="fixed, random, or directories of trained agents (default: fixed random)",
+        default=["network", "random"],
+        help="network, random, or names of controllers of the scenario (default: network random)",
     )
     parser.add_argument("--seeds", type=int, nargs="+", default=[1000, 1001, 1002])
     parser.add_argument("--seconds", type=int, help="episode length, default: last departure")
-    parser.add_argument(
-        "--additional",
-        type=Path,
-        nargs="+",
-        default=[],
-        help="SUMO additional files, for example tuned fixed-time programs tls.<name>.add.xml",
-    )
     parser.add_argument("--output", type=Path, help="CSV file for the results of every episode")
     args = parser.parse_args()
 
-    runs = [scenario_files(find_config(traffic)) for traffic in args.traffic]
-    settings = EnvSettings(num_seconds=args.seconds, additional_files=tuple(args.additional))
-    controllers = build_controllers(args.controllers, runs, settings)
+    controllers: dict[str, tuple[Environment, Policy | None]] = {}
     try:
+        runs = [scenario_files(find_config(traffic)) for traffic in args.traffic]
+        controllers = build_controllers(args.controllers, runs, args.seconds)
         results = evaluate(controllers, args.seeds, route_files=[run.route_file for run in runs])
+    except ValueError as error:
+        sys.exit(f"error: {error}")
     finally:
         for env, _ in controllers.values():
             env.close()

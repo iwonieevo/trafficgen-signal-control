@@ -14,7 +14,7 @@ uv run python scripts/run_sumo.py <scenario> [--gui] [--controller <name>]
 - `--gui`: open the simulation in `sumo-gui`. Without it, SUMO runs headless, which is what the tests and training use.
 - `--controller <name>`: use the signal programs in `tls.<name>.add.xml` of the scenario instead of the ones in the network, for example `--controller fixed-x12` on the grid. This also works for the `.sumocfg` of a run, so any run can be combined with any controller. An unknown name lists the available ones.
 
-The `.rou.xml` files of the scenarios hold a small fixed demand, so that every scenario runs without data. Generated traffic is run from the `.sumocfg` of a run, see [traffic-generation.md](traffic-generation.md#running).
+The `.rou.xml` files of the scenarios hold a small fixed demand, so that every scenario runs without data. Generated traffic is run from the `.sumocfg` of a run, see [traffic-generation.md](traffic-generation.md#running). To simulate a run with a controller, including a trained agent, and keep its measures, use `scripts/simulate.py`, see [simulation.md](simulation.md).
 
 ## Scenario layout
 

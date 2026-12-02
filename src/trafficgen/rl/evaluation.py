@@ -68,6 +68,7 @@ def run_episode(
     policy: Policy | None,
     seed: int,
     route_file: Path | None = None,
+    tripinfo: Path | None = None,
 ) -> dict[str, float]:
     """Run one episode and measure it.
 
@@ -78,6 +79,8 @@ def run_episode(
         policy: Chooses the actions. ``None`` takes random actions, seeded with ``seed``.
         seed: Seed of the episode: it chooses the route file and seeds SUMO.
         route_file: Route file to run, instead of drawing one.
+        tripinfo: File to keep the trips SUMO writes. By default they go to a temporary
+            file, which is deleted after the measures are read.
 
     Returns:
         The trip measures of ``read_tripinfo``, the number of decisions (of one light)
@@ -90,8 +93,8 @@ def run_episode(
         choose = policy
 
     with tempfile.TemporaryDirectory() as directory:
-        tripinfo = Path(directory) / "tripinfo.xml"
-        options: dict[str, Any] = {"tripinfo": tripinfo}
+        trips = tripinfo if tripinfo is not None else Path(directory) / "tripinfo.xml"
+        options: dict[str, Any] = {"tripinfo": trips}
         if route_file is not None:
             options["route_file"] = route_file
         if isinstance(env, MultiSignalControlEnv):
@@ -100,7 +103,7 @@ def run_episode(
             decisions, total_reward = _run_single_agent(env, choose, seed, options)
         # SUMO writes the last trips when it stops.
         env.unwrapped.close()
-        result = read_tripinfo(tripinfo)
+        result = read_tripinfo(trips)
     result["decisions"] = float(decisions)
     result["reward"] = total_reward
     return result

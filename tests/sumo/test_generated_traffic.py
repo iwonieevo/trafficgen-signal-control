@@ -189,7 +189,7 @@ def test_scripts_generate_and_run_traffic(tmp_path, grid_config_path):
     ]  # fmt: skip
     result = subprocess.run(generate, capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
-    assert "run it with: uv run python scripts/run_sumo.py" in result.stdout
+    assert "simulate it with: uv run python scripts/simulate.py" in result.stdout
 
     from_counts = [
         sys.executable, str(REPO_ROOT / "scripts" / "generate_traffic.py"),

@@ -28,11 +28,11 @@ uv run python scripts/train_agent.py scenarios/single-intersection/runs/train-x2
 uv run python scripts/evaluate_agents.py scenarios/single-intersection/runs/test-x20-*/sumo/run.sumocfg --controllers fixed random models/single-intersection/dqn-x20 models/single-intersection/ppo-x20 --seeds 1000 1001 1002 --output results/single-intersection-x20.csv
 ```
 
-Watch a controller in SUMO-GUI. `--delay` is in milliseconds per simulated second; raise it to follow the switching of the lights:
+Simulate one run with one controller, store the outcome in the run and watch it in SUMO-GUI with `scripts/simulate.py`, described in [simulation.md](simulation.md). `--delay` is in milliseconds per simulated second; raise it to follow the switching of the lights:
 
 ```bash
-uv run python scripts/watch_agent.py scenarios/single-intersection/runs/test-x20-0410-10/sumo/run.sumocfg models/single-intersection/dqn-x20 --seconds 600 --delay 50
-uv run python scripts/watch_agent.py scenarios/single-intersection/runs/test-x20-0410-10/sumo/run.sumocfg fixed --seconds 600
+uv run python scripts/simulate.py scenarios/single-intersection/runs/test-x20-0410-10 --controller models/single-intersection/dqn-x20 --gui --delay 50
+uv run python scripts/simulate.py scenarios/single-intersection/runs/test-x20-0410-10 --controller network --gui
 ```
 
 The grid works the same way, with its own runs and agents:
@@ -42,10 +42,10 @@ uv run python scripts/generate_traffic.py --config scenarios/grid-2x2/scenario.t
 # ... the other training and test hours
 uv run python scripts/train_agent.py scenarios/grid-2x2/runs/train-x12-*/sumo/run.sumocfg --algorithm ppo --timesteps 57600 --output-dir models/grid-2x2/ppo-x12
 uv run python scripts/evaluate_agents.py scenarios/grid-2x2/runs/test-x12-*/sumo/run.sumocfg --controllers fixed random models/grid-2x2/ppo-x12
-uv run python scripts/watch_agent.py scenarios/grid-2x2/runs/test-x12-0410-10/sumo/run.sumocfg models/grid-2x2/ppo-x12 --seconds 600
+uv run python scripts/simulate.py scenarios/grid-2x2/runs/test-x12-0410-10 --controller models/grid-2x2/ppo-x12 --gui
 ```
 
-To compare with tuned fixed-time programs, such as the `tls.<name>.add.xml` files of a scenario, pass them with `--additional` to `evaluate_agents.py` or `watch_agent.py`. SUMO then runs the last loaded program of every light; trained agents replace it with their own phases, so the option only changes `fixed`.
+To compare with tuned fixed-time programs, such as the `tls.<name>.add.xml` files of a scenario, pass them with `--additional` to `evaluate_agents.py`. SUMO then runs the last loaded program of every light; trained agents replace it with their own phases, so the option only changes `fixed`. `simulate.py` takes the name of the program instead, as its controller: `--controller fixed-x12`.
 
 A scenario name such as `single-intersection` can be used instead of the `.sumocfg` files, which runs its small fixed demand. `models/` and `results/` are ignored by git.
 
@@ -53,7 +53,6 @@ A scenario name such as `single-intersection` can be used instead of the `.sumoc
 |---|---|
 | `train_agent.py` | `--algorithm dqn\|ppo` (required), `--timesteps` (decisions over all lights, default 50000), `--seed`, `--seconds` (episode length, default: the last departure of the run), `--reward`, `--hyperparameters` (JSON, changes to the defaults), `--output-dir` |
 | `evaluate_agents.py` | `--controllers` (`fixed`, `random` or agent directories, default `fixed random`), `--seeds` (default 1000 1001 1002), `--seconds`, `--additional` (SUMO files such as tuned programs), `--output` (CSV of every episode) |
-| `watch_agent.py` | `traffic`, `controller` (agent directory, `fixed` or `random`), `--seed`, `--seconds`, `--additional`, `--delay` (ms per simulated second) |
 
 A trained agent is a directory with `model.zip`, `training.json` (algorithm, hyperparameters, traffic, settings, training time) and `monitor.csv` (the total reward and length of every training episode, for a learning curve).
 
@@ -183,5 +182,5 @@ Per test day, DQN waits 4.7 s, 11.5 s and 4.4 s, against 25.9 s, 25.5 s and 21.4
 | `src/trafficgen/rl/multi_agent.py` | One shared policy for all lights: the lights as a vectorized environment |
 | `src/trafficgen/rl/training.py` | DQN and PPO, their default hyperparameters, saving and loading agents |
 | `src/trafficgen/rl/evaluation.py` | Running episodes, reading the trips, comparing and summarizing controllers |
-| `scripts/train_agent.py`, `scripts/evaluate_agents.py`, `scripts/watch_agent.py` | Training, evaluation and watching a controller in SUMO-GUI from the command line |
+| `scripts/train_agent.py`, `scripts/evaluate_agents.py` | Training and evaluation from the command line. Simulating one run with an agent, also in SUMO-GUI, is `scripts/simulate.py`, see [simulation.md](simulation.md) |
 | `tests/main/test_rl_*.py`, `tests/sumo/test_rl_*.py` | Tests without and with SUMO, including short training on the single intersection and the grid |

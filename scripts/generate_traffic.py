@@ -1,7 +1,7 @@
 """Generate traffic for a scenario: junction counts, network flows and SUMO input in one step.
 
 Everything is written to one run directory, by default ``runs/<run>`` next to the config.
-The run can then be started with: uv run python scripts/run_sumo.py <run>/sumo/run.sumocfg
+The run can then be simulated with: uv run python scripts/simulate.py <run>
 Instead of generating counts for a time range, counts can be read from a CSV file.
 """
 
@@ -96,7 +96,7 @@ def main() -> None:
 
 
 def print_summary(run: GeneratedTraffic) -> None:
-    """Print what was generated and the command that runs it.
+    """Print what was generated and the command that simulates it.
 
     Args:
         run: The generated run.
@@ -105,7 +105,7 @@ def print_summary(run: GeneratedTraffic) -> None:
     print(f"wrote {run.output_dir}")
     print(f"{hours} hours, {run.sumo.vehicles} vehicles, seed {run.seed}")
     print(f"{len(run.flows.adjusted_hours)} hours use shares other than the preferred ones")
-    print(f"run it with: uv run python scripts/run_sumo.py {run.sumo.config_file.as_posix()}")
+    print(f"simulate it with: uv run python scripts/simulate.py {run.output_dir.as_posix()}")
 
 
 if __name__ == "__main__":

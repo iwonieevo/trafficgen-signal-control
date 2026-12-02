@@ -140,10 +140,10 @@ The commands of [Running](#running): DQN and PPO trained for 36000 decisions (50
 
 | Controller | Waiting time | Time loss | Depart delay | Vehicles |
 |---|---|---|---|---|
-| Fixed-time, 90 s cycle | 32.1 s (± 7.6) | 45.1 s | 47.3 s | 1581 |
-| Random | 21.1 s (± 7.3) | 39.0 s | 15.6 s | 1622 |
-| DQN | **13.8 s** (± 6.0) | 33.3 s | 8.4 s | 1625 |
-| PPO | **14.0 s** (± 5.5) | 33.7 s | 6.6 s | 1627 |
+| Fixed-time, 90 s cycle | 32.1 s (+/- 7.6) | 45.1 s | 47.3 s | 1581 |
+| Random | 21.1 s (+/- 7.3) | 39.0 s | 15.6 s | 1622 |
+| DQN | **13.8 s** (+/- 6.0) | 33.3 s | 8.4 s | 1625 |
+| PPO | **14.0 s** (+/- 5.5) | 33.7 s | 6.6 s | 1627 |
 
 Means per vehicle over the nine episodes, in brackets the standard deviation between episodes. Per test day, the waiting time of DQN is 9.9 s, 21.8 s and 9.7 s, against 27.2 s, 42.1 s and 27.1 s with the fixed-time program: the order of the controllers is the same on every day.
 
@@ -156,20 +156,20 @@ What this shows, and what it does not:
 
 ### Grid 2x2, x12
 
-The grid commands of [Running](#running): one shared policy for the four lights, DQN and PPO trained for 57600 decisions over all lights (20 hours of traffic, about 16 minutes each on a laptop) on the same ten hours as the single intersection, at 12 times the Kaggle volume, about 890 to 1320 vehicles per hour in the whole grid. Tested on 10:00 of 2017-04-10, 11 and 12 with three SUMO seeds each, on the network of this branch with 100 m entry roads and the default programs, offset 0.
+The grid commands of [Running](#running): one shared policy for the four lights, DQN and PPO trained for 57600 decisions over all lights (20 hours of traffic, about 16 minutes each on a laptop) on the same ten hours as the single intersection, at 12 times the Kaggle volume, about 890 to 1320 vehicles per hour in the whole grid. Tested on 10:00 of 2017-04-10, 11 and 12 with three SUMO seeds each, on the network as it was before [#22](https://github.com/iwonieevo/trafficgen-signal-control/pull/22), with 100 m entry roads, and the default programs, offset 0. The entry roads are 300 m long now, so these numbers come from the earlier network.
 
 | Controller | Waiting time | Time loss | Depart delay | Vehicles |
 |---|---|---|---|---|
-| Fixed-time, 90 s cycle | 24.3 s (± 2.2) | 35.5 s | 1.3 s | 977 |
-| Random | 17.2 s (± 3.1) | 33.3 s | 3.9 s | 976 |
-| DQN, shared | **6.9 s** (± 3.5) | 19.0 s | 2.0 s | 976 |
-| PPO, shared | **7.7 s** (± 2.8) | 20.2 s | 1.1 s | 978 |
+| Fixed-time, 90 s cycle | 24.3 s (+/- 2.2) | 35.5 s | 1.3 s | 977 |
+| Random | 17.2 s (+/- 3.1) | 33.3 s | 3.9 s | 976 |
+| DQN, shared | **6.9 s** (+/- 3.5) | 19.0 s | 2.0 s | 976 |
+| PPO, shared | **7.7 s** (+/- 2.8) | 20.2 s | 1.1 s | 978 |
 
-Per test day, DQN waits 4.7 s, 11.5 s and 4.4 s, against 25.9 s, 25.5 s and 21.4 s with the fixed-time programs. As on the single intersection, both agents wait about a third as long as with the default programs, and the default programs are untuned. The tuned programs of [#23](https://github.com/iwonieevo/trafficgen-signal-control/pull/23) halve the waiting time at x12 on their run (28.6 s to 14.6 s, on the network with 300 m entries and six morning hours), so they are the baseline to compare with once they are merged: `--additional scenarios/grid-2x2/tls.fixed-x12.add.xml`. The same limits as above apply: one training seed and three test hours.
+Per test day, DQN waits 4.7 s, 11.5 s and 4.4 s, against 25.9 s, 25.5 s and 21.4 s with the fixed-time programs. As on the single intersection, both agents wait about a third as long as with the default programs, and the default programs are untuned. The tuned programs of [sumo.md](sumo.md#fixed-time-baselines) halve the waiting time at x12 on their run (28.6 s to 14.6 s, on the network with 300 m entries and six morning hours), so they are the baseline to compare with: `--additional scenarios/grid-2x2/tls.fixed-x12.add.xml`. The same limits as above apply: one training seed and three test hours.
 
 ## Next steps
 
-- **A tuned fixed-time baseline.** The 90 s program of the network is not tuned for any volume. The programs from Webster's method for `grid-2x2` ([#23](https://github.com/iwonieevo/trafficgen-signal-control/pull/23)) show how much tuning changes; the single intersection needs the same, or the comparison runs on the grid.
+- **A tuned fixed-time baseline.** The 90 s program of the network is not tuned for any volume. The programs from Webster's method for `grid-2x2` ([sumo.md](sumo.md#fixed-time-baselines)) show how much tuning changes; the single intersection needs the same, or the comparison runs on the grid.
 - **Cooperation on the grid.** The shared policy sees only its own junction. Observations of neighbouring lights, or a reward of the whole network, may let the lights coordinate, as the offsets of the fixed-time programs do.
 - **Tuning.** Training length, learning rates, `delta_time`, the reward, and several training seeds per algorithm, since one seed shows a direction and not a result.
 - **More traffic levels.** Training and testing at the levels of the fixed-time baselines, x1, x7, x12 and x16, and across the day.

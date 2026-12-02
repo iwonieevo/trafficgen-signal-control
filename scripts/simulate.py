@@ -1,12 +1,13 @@
-"""Simulate a generated run with a chosen traffic light controller, or replay a simulation.
+"""Simulate traffic with a chosen traffic light controller, or replay a stored simulation.
 
-  simulate.py RUN_DIR [--controller C] [--seed N] [--gui] [--delay MS]
+  simulate.py TRAFFIC [--controller C] [--seed N] [--gui] [--delay MS]
   simulate.py --replay SIM_DIR [--gui] [--delay MS]
 
-The run comes from generate_traffic.py. The outcome is stored in
-RUN_DIR/sim/<controller>-seed<N>/ and a replay of it writes nothing. Controllers are
-chosen, not fitted: network, random, a tuned program of the scenario such as fixed-x12,
-or the directory of an agent from train_agent.py. Described in docs/simulation.md.
+TRAFFIC is a run directory of generate_traffic.py, whose simulation is stored in
+TRAFFIC/sim/<controller>-seed<N>/, or the name of a scenario for a first look at its demo
+demand, which stores nothing. A replay writes nothing either. Controllers are chosen, not
+fitted: network, random, or the name of tuned programs or a trained agent in the
+controllers/ directory of the scenario. Described in docs/simulation.md.
 """
 
 import argparse
@@ -37,15 +38,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("run", nargs="?", type=Path, help="run directory of generate_traffic.py")
     parser.add_argument(
-        "--replay", type=Path, metavar="SIM_DIR", help="simulation directory to run again"
+        "traffic", nargs="?", help="run directory of generate_traffic.py, or a scenario name"
+    )
+    parser.add_argument(
+        "--replay", type=Path, metavar="SIM_DIR", help="stored simulation to run again"
     )
     parser.add_argument(
         "--controller",
         default="network",
-        help="network (default), random, a tls.<name>.add.xml of the scenario such as "
-        "fixed-x12, or the directory of a trained agent",
+        help="network (default), random, or the name of a controller in controllers/ of "
+        "the scenario, such as fixed-x12 or dqn-x12",
     )
     parser.add_argument(
         "--seed", type=int, default=DEFAULT_SEED, help=f"SUMO seed (default {DEFAULT_SEED})"
@@ -59,8 +62,8 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    if (args.run is None) == (args.replay is None):
-        parser.error("give either a run directory or --replay SIM_DIR")
+    if (args.traffic is None) == (args.replay is None):
+        parser.error("give either the traffic to simulate or --replay SIM_DIR")
     if args.replay is not None and (
         args.controller != parser.get_default("controller") or args.seed != DEFAULT_SEED
     ):
@@ -68,10 +71,14 @@ def main() -> None:
 
     try:
         if args.replay is None:
-            sim_dir, record = simulate(args.run, args.controller, args.seed, args.gui, args.delay)
+            simulation = simulate(args.traffic, args.controller, args.seed, args.gui, args.delay)
+            record = simulation.record
             print(f"{record['controller']['name']}, seed {record['seed']}:")
             print_measures(record["measures"])
-            print(f"saved to {sim_dir}")
+            if simulation.sim_dir is None:
+                print("not stored: the demo demand of a scenario has no run to store into")
+            else:
+                print(f"saved to {simulation.sim_dir}")
         else:
             result = replay(args.replay, args.gui, args.delay)
             print(f"replay of {result.record['controller']['name']}, seed {result.record['seed']}:")

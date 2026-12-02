@@ -20,7 +20,8 @@ venv/
 /data/raw/
 /data/processed/
 
-# Trained models and checkpoints
+# Controllers made for a scenario (tuned programs, trained agents), models and checkpoints
+/scenarios/*/controllers/
 /models/
 /checkpoints/
 *.pt

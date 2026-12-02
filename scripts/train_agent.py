@@ -1,15 +1,17 @@
-"""Train a DQN or PPO agent to control the traffic light of a scenario or of generated runs."""
+"""Train a DQN or PPO agent to control the traffic lights of a scenario or of generated runs.
+
+The agent is saved to controllers/<name>/ of the scenario, as model.zip with training.json
+and monitor.csv, and runs with: uv run python scripts/simulate.py <run> --controller <name>.
+Described in docs/rl.md.
+"""
 
 import argparse
 import json
-from pathlib import Path
-
-from run_sumo import find_config
+import sys
 
 from trafficgen.rl import REWARDS, EnvSettings, make_env, scenario_files
 from trafficgen.rl.training import ALGORITHMS, train_agent
-
-MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
+from trafficgen.scenarios import find_config, new_controller_dir
 
 
 def main() -> None:
@@ -32,15 +34,17 @@ def main() -> None:
         help="changes to the default hyperparameters as JSON, e.g. '{\"learning_rate\": 0.0005}'",
     )
     parser.add_argument(
-        "--output-dir",
-        type=Path,
-        help="directory of the agent, default: models/<algorithm>-seed<seed>",
+        "--name", help="name of the controller, default: <algorithm>-seed<seed>"
     )
     args = parser.parse_args()
 
-    runs = [scenario_files(find_config(traffic)) for traffic in args.traffic]
+    try:
+        runs = [scenario_files(find_config(traffic)) for traffic in args.traffic]
+        name = args.name or f"{args.algorithm}-seed{args.seed}"
+        output_dir = new_controller_dir(runs[0].net_file, name)
+    except ValueError as error:
+        sys.exit(f"error: {error}")
     settings = EnvSettings(num_seconds=args.seconds, reward=args.reward)
-    output_dir = args.output_dir or MODELS_DIR / f"{args.algorithm}-seed{args.seed}"
 
     env = make_env(runs, settings)
     model = train_agent(

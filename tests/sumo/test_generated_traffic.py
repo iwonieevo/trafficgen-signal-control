@@ -204,9 +204,7 @@ def test_scripts_generate_and_run_traffic(tmp_path, grid_config_path):
         output_dir / "sumo" / "routes.rou.xml"
     )
 
-    run_sumo = [
-        sys.executable, str(REPO_ROOT / "scripts" / "run_sumo.py"),
-        str(output_dir / "sumo" / "run.sumocfg"),
-    ]  # fmt: skip
-    result = subprocess.run(run_sumo, capture_output=True, text=True, check=False)
+    simulate = [sys.executable, str(REPO_ROOT / "scripts" / "simulate.py"), str(output_dir)]
+    result = subprocess.run(simulate, capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
+    assert (output_dir / "sim" / "network-seed1000" / "simulation.json").is_file()

@@ -1,5 +1,7 @@
 """Tests of the tuning of fixed-time signal programs, without SUMO."""
 
+import json
+import shutil
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -115,11 +117,14 @@ def test_all_junctions_get_the_cycle_of_the_busiest_one(tuning, programs):
 
 
 def test_script_writes_programs_for_a_run(tuning, monkeypatch, tmp_path, capsys):
+    # A copy of the network, so the controller is written to tmp_path/controllers/.
+    net_file = tmp_path / "grid.net.xml"
+    shutil.copy(GRID_NET, net_file)
     run = tmp_path / "run"
     (run / "sumo").mkdir(parents=True)
     (run / "flows").mkdir()
     (run / "sumo" / "run.sumocfg").write_text(
-        f'<configuration><input><net-file value="{GRID_NET.as_posix()}"/>'
+        f'<configuration><input><net-file value="{net_file.as_posix()}"/>'
         '<route-files value="routes.rou.xml"/></input></configuration>'
     )
     (run / "flows" / "turn_flows.csv").write_text(
@@ -128,13 +133,16 @@ def test_script_writes_programs_for_a_run(tuning, monkeypatch, tmp_path, capsys)
         "2024-03-04 08:00:00,J1,bottom0A0,A0A1,1.0,1.0,300\n"
         "2024-03-04 08:00:00,J2,A0B0,B0right0,1.0,1.0,600\n"
     )
-    output = tmp_path / "tls.test.add.xml"
-    arguments = [str(run), "--name", "test", "--output", str(output), "--no-offsets"]
+    arguments = [str(run), "--name", "test", "--no-offsets"]
     monkeypatch.setattr(sys, "argv", ["tune_fixed_time.py", *arguments])
 
     tuning.main()
 
     assert "design hour 2024-03-04 08:00:00" in capsys.readouterr().out
+    output = tmp_path / "controllers" / "test" / "programs.add.xml"
+    info = json.loads((output.parent / "tuning.json").read_text())
+    assert info["design_hour"] == "2024-03-04 08:00:00"
+    assert info["offsets"] is False
     logics = {logic.attrib["id"]: logic for logic in ET.parse(output).getroot().iter("tlLogic")}
     assert sorted(logics) == ["A0", "A1", "B0", "B1"]
     for logic in logics.values():

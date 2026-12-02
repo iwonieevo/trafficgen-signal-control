@@ -1,48 +1,79 @@
-"""Simulate a run of the traffic generator with a chosen traffic light controller.
+"""Simulate traffic with a chosen traffic light controller, and replay stored simulations.
 
-A run holds the demand: every vehicle with its departure time and route, the same for
-every controller. A simulation adds the outcome of one controller with one SUMO seed and
-is stored inside the run, so one run can hold the simulations of many controllers:
+A run of the traffic generator holds the demand: every vehicle with its departure time
+and route, the same for every controller. A simulation adds the outcome of one controller
+with one SUMO seed and is stored inside the run, so one run can hold the simulations of
+many controllers:
 
     runs/<run>/sim/<controller>-seed<seed>/
         tripinfo.xml       trips SUMO wrote for every vehicle
         simulation.json    controller, seed, episode length and measures
 
-Controllers are chosen, never fitted here: tuned programs and trained agents are made
-beforehand by ``scripts/tune_fixed_time.py`` and ``scripts/train_agent.py``.
+The demo demand of a scenario can be simulated too, for a first look. Nothing is stored
+then, since it has no run to store into.
 
-- ``network``: the programs in the network file.
+Controllers are chosen by name, never fitted here. Tuned programs and trained agents are
+made beforehand by ``scripts/tune_fixed_time.py`` and ``scripts/train_agent.py`` into the
+``controllers/`` directory of the scenario (see ``trafficgen.scenarios``):
+
+- ``network``: the programs in the network file, or no traffic lights if it has none.
 - ``random``: a random green phase at every decision, seeded with the SUMO seed.
-- ``<name>``: the programs in ``tls.<name>.add.xml`` next to the network, such as
-  ``fixed-x12``.
-- the directory of a trained agent, with ``model.zip`` and ``training.json``. The agent
-  runs with the environment settings it was trained with.
+- ``<name>`` of tuned programs: ``controllers/<name>/programs.add.xml``.
+- ``<name>`` of a trained agent: ``controllers/<name>/model.zip``. The agent runs with the
+  environment settings it was trained with.
 
-Every controller runs in the signal control environment of ``trafficgen.rl``, so the
-measures are the same as those of ``scripts/evaluate_agents.py``. A simulation is
-deterministic for its run, controller and seed, so a replay reruns it, for example in
-SUMO-GUI, and checks that the measures come out the same.
+On a network with traffic lights every controller runs in the signal control environment
+of ``trafficgen.rl``, so the measures are the same as those of
+``scripts/evaluate_agents.py``. A network without traffic lights runs in plain SUMO with
+the same SUMO options, until every vehicle has arrived. A simulation is deterministic for
+its traffic, controller and seed, so a replay reruns it, for example in sumo-gui, and
+checks that the measures come out the same.
 """
 
 import hashlib
 import json
 import math
-import os
+import subprocess
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from trafficgen.rl.env import EnvSettings, last_departure, make_env, scenario_files
-from trafficgen.rl.evaluation import Policy, run_episode
+from trafficgen.rl.env import (
+    EnvSettings,
+    count_traffic_lights,
+    last_departure,
+    make_env,
+    scenario_files,
+)
+from trafficgen.rl.evaluation import Policy, read_tripinfo, run_episode
+from trafficgen.scenarios import (
+    RESERVED_CONTROLLERS,
+    available_controllers,
+    config_inputs,
+    controllers_dir,
+    find_config,
+)
+from trafficgen.simulation.tools import find_sumo_program
 
-BASELINES = ("network", "random")
 DEFAULT_SEED = 1000
 DEFAULT_GUI_DELAY_MS = 50
 SIMULATION_FILE = "simulation.json"
+PROGRAMS_FILE = "programs.add.xml"
+MODEL_FILE = "model.zip"
 
 # Settings that belong to an agent. The rest of EnvSettings describes the episode.
 AGENT_SETTINGS = ("delta_time", "yellow_time", "min_green", "max_green", "reward")
+
+# The options sumo-rl starts SUMO with, so that plain SUMO runs measure the same way:
+# vehicles wait to enter as long as needed, nothing is teleported.
+PLAIN_SUMO_OPTIONS = (
+    "--max-depart-delay", "-1",
+    "--waiting-time-memory", "1000",
+    "--time-to-teleport", "-1",
+    "--no-warnings",
+    "--no-step-log",
+)  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -52,9 +83,9 @@ class Controller:
     Attributes:
         name: Name of the controller, used in the directory of a simulation.
         kind: ``network``, ``random``, ``program`` or ``agent``.
-        path: The program file, or the directory of the agent.
-        checksum: SHA-256 of the program file or of ``model.zip`` of the agent, so a replay
-            notices when the controller has changed since.
+        path: ``programs.add.xml`` of tuned programs, or the directory of an agent.
+        checksum: SHA-256 of ``programs.add.xml`` or ``model.zip``, so a replay notices
+            when the controller has changed since.
     """
 
     name: str
@@ -63,101 +94,18 @@ class Controller:
     checksum: str | None = None
 
 
-def find_controller(controller: str, net_file: Path) -> Controller:
-    """Resolve the name of a controller for a network.
+@dataclass(frozen=True)
+class Simulation:
+    """A simulation and where it is stored.
 
-    Args:
-        controller: ``network``, ``random``, the name of a ``tls.<name>.add.xml`` next to
-            the network, or the directory of a trained agent.
-        net_file: Network of the run.
-
-    Returns:
-        The controller.
-
-    Raises:
-        ValueError: If the controller is none of these.
+    Attributes:
+        sim_dir: Directory of the simulation in its run, or None for the demo demand of a
+            scenario, which is not stored.
+        record: What was simulated and its measures, as in ``simulation.json``.
     """
-    if controller in BASELINES:
-        return Controller(controller, controller)
-    program = net_file.parent / f"tls.{controller}.add.xml"
-    if program.is_file():
-        return Controller(controller, "program", program.resolve(), _checksum(program))
-    agent = Path(controller)
-    if (agent / "model.zip").is_file():
-        agent = agent.resolve()
-        return Controller(agent.name, "agent", agent, _checksum(agent / "model.zip"))
 
-    programs = sorted(
-        path.name.removeprefix("tls.").removesuffix(".add.xml")
-        for path in net_file.parent.glob("tls.*.add.xml")
-    )
-    raise ValueError(
-        f"unknown controller {controller!r}: not {', '.join(BASELINES)}, not a program of "
-        f"{net_file.parent.name} ({', '.join(programs) or 'none'}), and not a directory "
-        "with model.zip"
-    )
-
-
-def run_config(run_dir: Path) -> Path:
-    """Find the SUMO config of a run.
-
-    Raises:
-        ValueError: If the directory is not a run of the traffic generator.
-    """
-    config = Path(run_dir) / "sumo" / "run.sumocfg"
-    if not config.is_file():
-        raise ValueError(f"not a run of the traffic generator, {config} is missing")
-    return config
-
-
-def simulate(
-    run_dir: Path,
-    controller: str = "network",
-    seed: int = DEFAULT_SEED,
-    gui: bool = False,
-    delay_ms: int = DEFAULT_GUI_DELAY_MS,
-) -> tuple[Path, dict[str, Any]]:
-    """Simulate a run with a controller and store the outcome in the run.
-
-    An earlier simulation with the same controller and seed is replaced.
-
-    Args:
-        run_dir: Directory of a run of the traffic generator.
-        controller: See ``find_controller``.
-        seed: SUMO seed. It also seeds ``random``.
-        gui: Show the simulation in SUMO-GUI.
-        delay_ms: Milliseconds per simulated second in SUMO-GUI.
-
-    Returns:
-        The directory of the simulation, and its record as stored in ``simulation.json``.
-    """
-    run_dir = Path(run_dir).resolve()
-    files = scenario_files(run_config(run_dir))
-    resolved = find_controller(controller, files.net_file)
-    sim_dir = run_dir / "sim" / f"{resolved.name}-seed{seed}"
-    sim_dir.mkdir(parents=True, exist_ok=True)
-
-    measures, settings = _run(run_dir, resolved, seed, gui, delay_ms, sim_dir / "tripinfo.xml")
-    record = {
-        "run": _relative(run_dir, sim_dir),
-        "controller": {
-            "name": resolved.name,
-            "kind": resolved.kind,
-            "path": None if resolved.path is None else _relative(resolved.path, sim_dir),
-            "checksum": resolved.checksum,
-        },
-        "seed": seed,
-        "seconds": last_departure(files.route_file),
-        # The program file is the path of the controller; the GUI does not change the outcome.
-        "env_settings": {
-            key: value
-            for key, value in asdict(settings).items()
-            if key not in ("gui", "additional_files")
-        },
-        "measures": {key: None if math.isnan(value) else value for key, value in measures.items()},
-    }
-    (sim_dir / SIMULATION_FILE).write_text(json.dumps(record, indent=2) + "\n")
-    return sim_dir, record
+    sim_dir: Path | None
+    record: dict[str, Any]
 
 
 @dataclass(frozen=True)
@@ -177,13 +125,138 @@ class Replay:
     differences: list[str]
 
 
+def find_controller(name: str, net_file: Path) -> Controller:
+    """Resolve the name of a controller for a network.
+
+    Args:
+        name: ``network``, ``random``, or the name of a directory in ``controllers/`` of
+            the scenario of the network.
+        net_file: Network of the traffic.
+
+    Returns:
+        The controller.
+
+    Raises:
+        ValueError: If the network has no such controller.
+    """
+    if name in RESERVED_CONTROLLERS:
+        return Controller(name, name)
+    directory = controllers_dir(net_file) / name
+    if (directory / PROGRAMS_FILE).is_file():
+        return Controller(
+            name, "program", directory / PROGRAMS_FILE, _checksum(directory / PROGRAMS_FILE)
+        )
+    if (directory / MODEL_FILE).is_file():
+        return Controller(name, "agent", directory, _checksum(directory / MODEL_FILE))
+    available = ", ".join(available_controllers(net_file))
+    raise ValueError(f"unknown controller {name!r} for {net_file.name}. Available: {available}")
+
+
+def controller_settings(
+    controller: Controller, gui: bool = False
+) -> tuple[EnvSettings, Policy | None, list[str] | None]:
+    """The environment settings and policy that run a controller.
+
+    Args:
+        controller: The controller.
+        gui: Show the simulation in sumo-gui.
+
+    Returns:
+        The settings, the policy (None for fixed-time programs, which ignore it, and for
+        ``random``), and the traffic lights an agent was trained for (None otherwise).
+    """
+    if controller.kind == "network":
+        return EnvSettings(gui=gui, fixed_time=True), None, None
+    if controller.kind == "program":
+        assert controller.path is not None
+        return (
+            EnvSettings(gui=gui, fixed_time=True, additional_files=(controller.path,)),
+            None,
+            None,
+        )
+    if controller.kind == "agent":
+        assert controller.path is not None
+        from trafficgen.rl.training import load_agent  # PyTorch takes a few seconds to load.
+
+        _, policy = load_agent(controller.path)
+        info_file = controller.path / "training.json"
+        info = json.loads(info_file.read_text()) if info_file.is_file() else {}
+        trained = info.get("env_settings", {})
+        own = {key: trained[key] for key in AGENT_SETTINGS if key in trained}
+        return EnvSettings(gui=gui, **own), policy, info.get("traffic_lights")
+    return EnvSettings(gui=gui), None, None
+
+
+def find_traffic(traffic: str | Path) -> tuple[Path, Path | None]:
+    """Find the SUMO config of the traffic to simulate.
+
+    Args:
+        traffic: Directory of a run of the traffic generator, or the name of a scenario
+            for its demo demand.
+
+    Returns:
+        The SUMO config, and the run directory, or None for a scenario.
+
+    Raises:
+        ValueError: If the traffic is neither.
+    """
+    path = Path(traffic)
+    config = path / "sumo" / "run.sumocfg"
+    if config.is_file():
+        return config, path.resolve()
+    if path.is_dir():
+        raise ValueError(f"not a run of the traffic generator, {config} is missing")
+    return find_config(str(traffic)), None
+
+
+def simulate(
+    traffic: str | Path,
+    controller: str = "network",
+    seed: int = DEFAULT_SEED,
+    gui: bool = False,
+    delay_ms: int = DEFAULT_GUI_DELAY_MS,
+) -> Simulation:
+    """Simulate traffic with a controller. A run stores the outcome, a scenario does not.
+
+    An earlier simulation of the run with the same controller and seed is replaced.
+
+    Args:
+        traffic: Directory of a run of the traffic generator, or the name of a scenario.
+        controller: See ``find_controller``.
+        seed: SUMO seed. It also seeds ``random``.
+        gui: Show the simulation in sumo-gui.
+        delay_ms: Milliseconds per simulated second in sumo-gui.
+
+    Returns:
+        The simulation.
+    """
+    config, run_dir = find_traffic(traffic)
+    resolved = find_controller(controller, _network(config))
+    record: dict[str, Any] = {
+        "run": None,
+        "controller": {"name": resolved.name, "kind": resolved.kind, "checksum": resolved.checksum},
+        "seed": seed,
+    }
+    if run_dir is None:
+        with tempfile.TemporaryDirectory() as directory:
+            outcome = _run(config, resolved, seed, gui, delay_ms, Path(directory) / "tripinfo.xml")
+        return Simulation(None, {**record, **outcome})
+
+    sim_dir = run_dir / "sim" / f"{resolved.name}-seed{seed}"
+    sim_dir.mkdir(parents=True, exist_ok=True)
+    outcome = _run(config, resolved, seed, gui, delay_ms, sim_dir / "tripinfo.xml")
+    record = {**record, "run": "../..", **outcome}
+    (sim_dir / SIMULATION_FILE).write_text(json.dumps(record, indent=2) + "\n")
+    return Simulation(sim_dir, record)
+
+
 def replay(sim_dir: Path, gui: bool = False, delay_ms: int = DEFAULT_GUI_DELAY_MS) -> Replay:
     """Run a stored simulation again and compare its measures. Nothing is written.
 
     Args:
         sim_dir: Directory of a simulation, with ``simulation.json``.
-        gui: Show the simulation in SUMO-GUI.
-        delay_ms: Milliseconds per simulated second in SUMO-GUI.
+        gui: Show the simulation in sumo-gui.
+        delay_ms: Milliseconds per simulated second in sumo-gui.
 
     Returns:
         The replay, with what changed and differs since the simulation.
@@ -196,61 +269,45 @@ def replay(sim_dir: Path, gui: bool = False, delay_ms: int = DEFAULT_GUI_DELAY_M
     if not record_file.is_file():
         raise ValueError(f"not a simulation, {record_file} is missing")
     record = json.loads(record_file.read_text())
-    run_dir = (sim_dir / record["run"]).resolve()
-    run_config(run_dir)  # The run must still be there.
+    config, _ = find_traffic((sim_dir / record["run"]).resolve())
 
     stored = record["controller"]
-    changed = []
-    if stored["kind"] in BASELINES:
-        controller = Controller(stored["name"], stored["kind"])
-    else:
-        path = (sim_dir / stored["path"]).resolve()
-        source = path / "model.zip" if stored["kind"] == "agent" else path
-        if not source.is_file():
-            raise ValueError(f"the controller of this simulation is gone: {source}")
-        controller = Controller(stored["name"], stored["kind"], path, _checksum(source))
-        if controller.checksum != stored["checksum"]:
-            changed.append(str(source))
+    controller = find_controller(stored["name"], _network(config))
+    if controller.kind != stored["kind"]:
+        raise ValueError(
+            f"{stored['name']} was a {stored['kind']} controller, now a {controller.kind}"
+        )
+    changed = [str(controller.path)] if controller.checksum != stored["checksum"] else []
 
     with tempfile.TemporaryDirectory() as directory:
         tripinfo = Path(directory) / "tripinfo.xml"
-        measures, _ = _run(run_dir, controller, record["seed"], gui, delay_ms, tripinfo)
+        measures = _run(config, controller, record["seed"], gui, delay_ms, tripinfo)["measures"]
 
     differences = []
     for key, expected in record["measures"].items():
-        value = measures.get(key, math.nan)
-        same = (
-            math.isnan(value)
-            if expected is None
-            else math.isclose(value, expected, rel_tol=1e-9, abs_tol=1e-9)
-        )
+        value = measures.get(key)
+        if value is None or expected is None:
+            same = value is expected
+        else:
+            same = math.isclose(value, expected, rel_tol=1e-9, abs_tol=1e-9)
         if not same:
             differences.append(f"{key}: stored {expected}, replay {value}")
     return Replay(record, measures, changed, differences)
 
 
 def _run(
-    run_dir: Path,
-    controller: Controller,
-    seed: int,
-    gui: bool,
-    delay_ms: int,
-    tripinfo: Path,
-) -> tuple[dict[str, float], EnvSettings]:
-    """Run one episode of a run with a controller and return its measures and settings."""
-    files = scenario_files(run_config(run_dir))
-    policy: Policy | None = None
-    lights: list[str] | None = None
-    settings = EnvSettings(gui=gui)
-    if controller.kind == "network":
-        settings = EnvSettings(gui=gui, fixed_time=True)
-    elif controller.kind == "program":
-        assert controller.path is not None
-        settings = EnvSettings(gui=gui, fixed_time=True, additional_files=(controller.path,))
-    elif controller.kind == "agent":
-        assert controller.path is not None
-        settings, policy, lights = _load_agent(controller.path, gui)
+    config: Path, controller: Controller, seed: int, gui: bool, delay_ms: int, tripinfo: Path
+) -> dict[str, Any]:
+    """Run one simulation and return its length, settings and measures, as stored."""
+    net_file = _network(config)
+    if count_traffic_lights(net_file) == 0:
+        if controller.kind != "network":
+            raise ValueError(f"{net_file.name} has no traffic lights, only 'network' can run it")
+        measures = _run_plain(config, seed, gui, delay_ms, tripinfo)
+        return {"seconds": None, "env_settings": None, "measures": _json_measures(measures)}
 
+    files = scenario_files(config)
+    settings, policy, lights = controller_settings(controller, gui)
     # Without the step log SUMO prints only warnings, not a line per 100 simulated seconds.
     sumo_cmd = f"--no-step-log --delay {delay_ms}" if gui else "--no-step-log"
     env = make_env(files, settings, additional_sumo_cmd=sumo_cmd)
@@ -258,34 +315,53 @@ def _run(
         if lights is not None and lights != list(env.ts_ids):
             raise ValueError(
                 f"agent {controller.name} was trained for the traffic lights {lights}, "
-                f"the network of the run has {list(env.ts_ids)}"
+                f"the network has {list(env.ts_ids)}"
             )
         measures = run_episode(env, policy, seed, tripinfo=tripinfo)
     finally:
         env.close()
-    return measures, settings
+    return {
+        "seconds": last_departure(files.route_file),
+        # The program file is the controller; the GUI does not change the outcome.
+        "env_settings": {
+            key: value
+            for key, value in asdict(settings).items()
+            if key not in ("gui", "additional_files")
+        },
+        "measures": _json_measures(measures),
+    }
 
 
-def _load_agent(path: Path, gui: bool) -> tuple[EnvSettings, Policy, list[str] | None]:
-    """Load an agent with the environment settings it was trained with."""
-    from trafficgen.rl.training import load_agent  # PyTorch takes a few seconds to load.
+def _run_plain(
+    config: Path, seed: int, gui: bool, delay_ms: int, tripinfo: Path
+) -> dict[str, float]:
+    """Run a config in plain SUMO until every vehicle has arrived, and measure the trips."""
+    command = [
+        find_sumo_program("sumo-gui" if gui else "sumo"),
+        "-c", str(config),
+        "--seed", str(seed),
+        "--tripinfo-output", str(tripinfo),
+        "--tripinfo-output.write-unfinished",
+        *PLAIN_SUMO_OPTIONS,
+    ]  # fmt: skip
+    if gui:
+        command += ["--start", "--quit-on-end", "--delay", str(delay_ms)]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise ValueError(f"SUMO failed on {config}:\n{result.stderr}")
+    return read_tripinfo(tripinfo)
 
-    _, policy = load_agent(path)
-    info_file = path / "training.json"
-    info = json.loads(info_file.read_text()) if info_file.is_file() else {}
-    trained = info.get("env_settings", {})
-    own = {key: trained[key] for key in AGENT_SETTINGS if key in trained}
-    settings = EnvSettings(gui=gui, **own)
-    return settings, policy, info.get("traffic_lights")
+
+def _network(config: Path) -> Path:
+    networks = config_inputs(config, "net-file")
+    if len(networks) != 1:
+        raise ValueError(f"{config} must name exactly one net-file")
+    return networks[0]
+
+
+def _json_measures(measures: dict[str, float]) -> dict[str, float | None]:
+    return {key: None if math.isnan(value) else value for key, value in measures.items()}
 
 
 def _checksum(path: Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
-
-
-def _relative(path: Path, start: Path) -> str:
-    """A path relative to ``start`` with forward slashes, or absolute on another drive."""
-    try:
-        return Path(os.path.relpath(path, start)).as_posix()
-    except ValueError:  # Windows: a path on another drive has no relative form.
-        return Path(path).resolve().as_posix()

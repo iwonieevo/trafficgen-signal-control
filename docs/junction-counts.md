@@ -52,6 +52,14 @@ The junction counts read `id` and `data` of `[[junctions]]` and `[counts]` of th
 
 ## Running
 
+Download the Kaggle data once. `scripts/download_kaggle_data.py` takes no options: it downloads the dataset from Kaggle without an account, keeps it as `data/raw/kaggle_traffic.csv` and writes one file per junction, `data/processed/kaggle_junction_<n>.csv`, in the format of [Data](#data). Running it again replaces the files.
+
+```bash
+uv run python scripts/download_kaggle_data.py
+```
+
+`scripts/generate_counts.py` samples hourly counts for the junctions of a config:
+
 ```bash
 uv run python scripts/generate_counts.py --config scenarios/grid-2x2/scenario.toml --start 2017-04-03T00:00 --end 2017-04-10T00:00 --seed 42 --output scenarios/grid-2x2/runs/week-14/counts.csv
 ```

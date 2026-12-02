@@ -75,7 +75,7 @@ class EnvSettings:
         fixed_time: Run the programs of the network and ignore the actions.
         gui: Whether to show the simulation in SUMO-GUI.
         additional_files: SUMO additional files loaded in every episode, for example the
-            tuned fixed-time programs ``tls.<name>.add.xml`` of a scenario.
+            tuned fixed-time programs ``controllers/<name>/programs.add.xml`` of a scenario.
     """
 
     num_seconds: int | None = None

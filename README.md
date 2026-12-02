@@ -39,7 +39,7 @@ uv run python scripts/download_kaggle_data.py
 All commands run from the repository root, on any platform. A first look at a scenario, with its small demo traffic and no data needed:
 
 ```bash
-uv run python scripts/run_sumo.py grid-2x2 --gui
+uv run python scripts/simulate.py grid-2x2 --gui
 ```
 
 From the Kaggle data to a simulated run of the 2x2 grid, in four steps. How they fit together and what each one stores is in [docs/simulation.md](docs/simulation.md).
@@ -50,17 +50,20 @@ From the Kaggle data to a simulated run of the 2x2 grid, in four steps. How they
    uv run python scripts/generate_traffic.py --config scenarios/grid-2x2/scenario.toml --start 2017-04-10T10:00 --end 2017-04-10T11:00 --seed 5 --scale 12 --run demo-x12
    ```
 
-2. Optionally, train an RL agent on it into `models/grid-2x2/dqn-demo/`, a short demo of about a minute ([docs/rl.md](docs/rl.md)):
+2. Optionally, make controllers for the grid, saved in `scenarios/grid-2x2/controllers/`. Fixed-time programs tuned for the x12 level on a design run ([docs/sumo.md](docs/sumo.md#fixed-time-baselines)), and a short demo RL agent, about a minute of training ([docs/rl.md](docs/rl.md)):
 
    ```bash
-   uv run python scripts/train_agent.py scenarios/grid-2x2/runs/demo-x12/sumo/run.sumocfg --algorithm dqn --timesteps 2880 --output-dir models/grid-2x2/dqn-demo
+   uv run python scripts/generate_traffic.py --config scenarios/grid-2x2/scenario.toml --start 2017-04-03T07:00 --end 2017-04-03T13:00 --seed 1 --scale 12 --run weekday-x12
+   uv run python scripts/tune_fixed_time.py scenarios/grid-2x2/runs/weekday-x12 --name fixed-x12
+   uv run python scripts/train_agent.py scenarios/grid-2x2/runs/demo-x12/sumo/run.sumocfg --algorithm dqn --timesteps 2880 --name dqn-demo
    ```
 
-3. Simulate the run with a controller, headless or in sumo-gui. The outcome is stored in the run ([docs/simulation.md](docs/simulation.md)):
+3. Simulate the run with a controller, headless or in sumo-gui. `network`, the programs of the network, needs no step 2. The outcome is stored in the run ([docs/simulation.md](docs/simulation.md)):
 
    ```bash
+   uv run python scripts/simulate.py scenarios/grid-2x2/runs/demo-x12 --controller network
    uv run python scripts/simulate.py scenarios/grid-2x2/runs/demo-x12 --controller fixed-x12
-   uv run python scripts/simulate.py scenarios/grid-2x2/runs/demo-x12 --controller models/grid-2x2/dqn-demo --gui
+   uv run python scripts/simulate.py scenarios/grid-2x2/runs/demo-x12 --controller dqn-demo --gui
    ```
 
 4. Replay a stored simulation in sumo-gui:
@@ -79,7 +82,7 @@ Comparing controllers over many runs and seeds is described in [docs/rl.md](docs
 | [docs/traffic-generation.md](docs/traffic-generation.md) | The traffic generator as a whole: what you provide, configure and get, its steps, the shared config, the SUMO input and using a run from code |
 | [docs/junction-counts.md](docs/junction-counts.md) | Junction counts: the model of hourly counts per junction, its data, config, script and output |
 | [docs/network-flows.md](docs/network-flows.md) | Network flows: how counts are spread over the roads and turns of a network, config, script and output |
-| [docs/sumo.md](docs/sumo.md) | SUMO scenarios: running them, their files, the available scenarios |
+| [docs/sumo.md](docs/sumo.md) | SUMO scenarios: their files, the available scenarios, the fixed-time baselines and tuning them |
 | [docs/rl.md](docs/rl.md) | Reinforcement learning: the environment, training DQN and PPO agents, comparing them with fixed-time control, results |
 
 Notebooks, opened with `uv run jupyter lab`:
@@ -123,9 +126,9 @@ The project is pinned to Python 3.14, the only version used in development and C
 
 | Path | Description |
 |---|---|
-| `src/trafficgen/` | Traffic generator package: junction counts in `counts/`, network flows in `flows/`, SUMO input in `simulation/`, all together in `pipeline.py`, reinforcement learning in `rl/`, simulating a run with a controller in `control.py` |
+| `src/trafficgen/` | Traffic generator package: junction counts in `counts/`, network flows in `flows/`, SUMO input in `simulation/`, all together in `pipeline.py`, reinforcement learning in `rl/`, simulating with a controller in `control.py`, scenario files in `scenarios.py` |
 | `data/` | Downloaded and processed data, ignored by git |
-| `scenarios/` | One directory per scenario: SUMO files, traffic generator config, generated runs (ignored by git) |
+| `scenarios/` | One directory per scenario: SUMO files, traffic generator config, and generated runs and controllers (ignored by git) |
 | `scripts/` | Downloading data, generating traffic, running simulations, training and evaluating agents |
 | `notebooks/` | Data analysis, model fit and network flows |
 | `tests/` | Automated tests, grouped by what they need |

@@ -1,5 +1,6 @@
-"""Signal programs of the controllers in the real SUMO simulator, and their tuning."""
+"""Tuned fixed-time programs in the real SUMO simulator: tuning, phases and activation."""
 
+import json
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -10,12 +11,8 @@ import pytest
 from trafficgen import find_sumo_program, generate_traffic
 
 REPO_ROOT = Path(__file__).parents[2]
-GRID_DIR = REPO_ROOT / "scenarios" / "grid-2x2"
 JUNCTIONS = ("A0", "A1", "B0", "B1")
-CONTROLLERS = sorted(
-    path.name.removeprefix("tls.").removesuffix(".add.xml")
-    for path in GRID_DIR.glob("tls.*.add.xml")
-)
+MIN_YELLOW_S = 3.0
 START, END = "2024-03-04T06:00", "2024-03-04T08:00"
 
 
@@ -27,19 +24,53 @@ def run_script(name: str, *arguments: str) -> subprocess.CompletedProcess[str]:
 
 @pytest.fixture
 def grid_run_dir(tmp_path, grid_config_path) -> Path:
-    """Two hours of generated traffic on the grid, with the synthetic counts of the tests."""
+    """Two hours of generated traffic on a copy of the grid, with synthetic counts."""
     run = generate_traffic(grid_config_path, START, END, tmp_path / "run", seed=3, scale=8.0)
     return run.output_dir
 
 
-@pytest.mark.parametrize("controller", CONTROLLERS)
-def test_grid_runs_with_the_controller(controller):
-    result = run_script("run_sumo", "grid-2x2", "--controller", controller)
+@pytest.fixture
+def tuned(tmp_path, grid_run_dir) -> Path:
+    """Programs tuned for the run, in the controllers of the copy of the grid."""
+    result = run_script("tune_fixed_time", str(grid_run_dir), "--name", "tuned")
     assert result.returncode == 0, result.stderr
+    return tmp_path / "grid-2x2" / "controllers" / "tuned" / "programs.add.xml"
 
 
-@pytest.mark.parametrize("controller", CONTROLLERS)
-def test_programs_of_the_controller_are_the_active_ones(tmp_path, controller):
+def test_tuned_programs_keep_the_phases_of_the_network(tmp_path, tuned):
+    network = ET.parse(tmp_path / "grid-2x2" / "grid.net.xml").getroot()
+    states_in_network = {
+        program.attrib["id"]: [phase.attrib["state"] for phase in program.iter("phase")]
+        for program in network.iter("tlLogic")
+    }
+    programs = ET.parse(tuned).getroot().findall("tlLogic")
+    assert sorted(program.attrib["id"] for program in programs) == sorted(JUNCTIONS)
+
+    cycles = set()
+    for program in programs:
+        junction = program.attrib["id"]
+        # SUMO activates a program with a new id, which is the name of the controller.
+        assert program.attrib["programID"] == "tuned"
+        phases = program.findall("phase")
+        # The green phases are the actions of an RL agent, and the network has yellow after
+        # every green, so only the durations may differ.
+        assert [phase.attrib["state"] for phase in phases] == states_in_network[junction]
+        for phase in phases:
+            if "y" in phase.attrib["state"]:
+                assert float(phase.attrib["duration"]) >= MIN_YELLOW_S, junction
+        cycle = sum(float(phase.attrib["duration"]) for phase in phases)
+        assert 0 <= float(program.attrib["offset"]) < cycle, junction
+        cycles.add(cycle)
+    # Offsets only keep the junctions in step if all of them have the same cycle.
+    assert len(cycles) == 1
+    # The junctions next to the busy one start later, so its vehicles arrive on green.
+    assert any(float(program.attrib["offset"]) > 0 for program in programs)
+
+    info = json.loads((tuned.parent / "tuning.json").read_text())
+    assert info["cycle_s"] == next(iter(cycles))
+
+
+def test_tuned_programs_are_active_and_run_without_teleports(tmp_path, grid_run_dir, tuned):
     saved = {junction: tmp_path / f"{junction}.xml" for junction in JUNCTIONS}
     events = tmp_path / "save.add.xml"
     events.write_text(
@@ -50,10 +81,12 @@ def test_programs_of_the_controller_are_the_active_ones(tmp_path, controller):
         )
         + "</additional>"
     )
+    statistics = tmp_path / "statistics.xml"
     command = [
         find_sumo_program("sumo"),
-        "-c", str(GRID_DIR / "grid.sumocfg"),
-        "--additional-files", f"{GRID_DIR / f'tls.{controller}.add.xml'},{events}",
+        "-c", str(grid_run_dir / "sumo" / "run.sumocfg"),
+        "--additional-files", f"{tuned},{events}",
+        "--statistic-output", str(statistics),
         "--no-step-log",
     ]  # fmt: skip
     result = subprocess.run(command, capture_output=True, text=True, check=False)
@@ -61,42 +94,12 @@ def test_programs_of_the_controller_are_the_active_ones(tmp_path, controller):
 
     for junction, path in saved.items():
         programs = {logic.attrib["programID"] for logic in ET.parse(path).getroot().iter("tlLogic")}
-        assert programs == {controller}, junction
-
-
-def test_generated_run_runs_with_a_controller(grid_run_dir):
-    config = grid_run_dir / "sumo" / "run.sumocfg"
-    result = run_script("run_sumo", str(config), "--controller", "fixed-x7")
-    assert result.returncode == 0, result.stderr
-
-
-def test_programs_tuned_for_a_run_have_offsets_and_run_in_sumo(tmp_path, grid_run_dir):
-    output = tmp_path / "tls.tuned.add.xml"
-    result = run_script(
-        "tune_fixed_time", str(grid_run_dir), "--name", "tuned", "--output", str(output)
-    )
-    assert result.returncode == 0, result.stderr
-
-    programs = ET.parse(output).getroot().findall("tlLogic")
-    assert sorted(program.attrib["id"] for program in programs) == sorted(JUNCTIONS)
-    cycles = {
-        sum(int(phase.attrib["duration"]) for phase in program.iter("phase"))
-        for program in programs
-    }
-    assert len(cycles) == 1
-    offsets = [float(program.attrib["offset"]) for program in programs]
-    assert all(0 <= offset < next(iter(cycles)) for offset in offsets)
-    # The junctions next to the busy one start later, so its vehicles arrive on green.
-    assert any(offset > 0 for offset in offsets)
-
-    statistics = tmp_path / "statistics.xml"
-    command = [
-        find_sumo_program("sumo"),
-        "-c", str(grid_run_dir / "sumo" / "run.sumocfg"),
-        "--additional-files", str(output),
-        "--statistic-output", str(statistics),
-        "--no-step-log",
-    ]  # fmt: skip
-    result = subprocess.run(command, capture_output=True, text=True, check=False)
-    assert result.returncode == 0, result.stderr
+        assert programs == {"tuned"}, junction
     assert ET.parse(statistics).getroot().find("teleports").get("total") == "0"  # pyright: ignore[reportOptionalMemberAccess]
+
+
+def test_run_is_simulated_with_the_tuned_programs(grid_run_dir, tuned):
+    result = run_script("simulate", str(grid_run_dir), "--controller", "tuned")
+    assert result.returncode == 0, result.stderr
+    record = json.loads((grid_run_dir / "sim" / "tuned-seed1000" / "simulation.json").read_text())
+    assert record["controller"]["kind"] == "program"

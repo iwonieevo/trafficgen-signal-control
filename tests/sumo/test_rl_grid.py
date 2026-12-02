@@ -1,0 +1,87 @@
+"""Run the multi agent environment and shared policy training on the 2x2 grid in SUMO."""
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from trafficgen.rl import EnvSettings, MultiSignalControlEnv, make_env, run_episode, scenario_files
+from trafficgen.rl.multi_agent import SharedPolicyVecEnv
+from trafficgen.rl.training import load_agent, train_agent
+
+GRID = scenario_files(Path(__file__).parents[2] / "scenarios" / "grid-2x2" / "grid.sumocfg")
+SHORT = EnvSettings(num_seconds=120)
+LIGHTS = ["A0", "A1", "B0", "B1"]
+
+
+@pytest.fixture
+def grid():
+    """A short episode of the grid: 120 s, so 24 decisions per light."""
+    environment = make_env(GRID, SHORT)
+    assert isinstance(environment, MultiSignalControlEnv)
+    yield environment
+    environment.close()
+
+
+def test_grid_has_one_agent_per_traffic_light(grid):
+    assert grid.ts_ids == LIGHTS
+    assert grid.action_space.n == 2
+    observations, _ = grid.reset(seed=0)
+    assert set(observations) == set(LIGHTS)
+    assert all(grid.observation_space.contains(obs) for obs in observations.values())
+
+
+def test_grid_episode_ends_after_num_seconds(grid):
+    grid.reset(seed=0)
+    steps, done = 0, False
+    while not done:
+        observations, rewards, done, _ = grid.step({ts: 1 for ts in LIGHTS})
+        steps += 1
+        assert set(rewards) == set(LIGHTS)
+    assert steps == 24
+
+
+def test_shared_policy_vec_env_steps_every_light(grid):
+    vec = SharedPolicyVecEnv(grid)
+    vec.seed(0)
+    observations = vec.reset()
+    assert observations.shape == (4, *grid.observation_space.shape)
+    for _ in range(23):
+        observations, rewards, dones, _ = vec.step(np.zeros(4, dtype=int))
+        assert rewards.shape == (4,)
+        assert not dones.any()
+    observations, rewards, dones, infos = vec.step(np.zeros(4, dtype=int))
+    # The last step ends the episode for every light and starts the next one.
+    assert dones.all()
+    assert all(info["TimeLimit.truncated"] for info in infos)
+    assert all("terminal_observation" in info for info in infos)
+
+
+def test_fixed_time_runs_every_light_on_its_program():
+    fixed = make_env(GRID, EnvSettings(num_seconds=120, fixed_time=True))
+    try:
+        result = run_episode(fixed, None, seed=0)
+    finally:
+        fixed.close()
+    assert result["decisions"] == 24
+    assert result["vehicles"] > 0
+
+
+def test_shared_policy_is_trained_saved_and_loaded(tmp_path):
+    model_file = train_agent(
+        "ppo", make_env(GRID, SHORT), 192, tmp_path, 0, {"n_steps": 24, "batch_size": 32}
+    )
+    info = json.loads((tmp_path / "training.json").read_text())
+    assert info["traffic_lights"] == LIGHTS
+    # One monitor row per light and episode: 192 decisions are two episodes of four lights.
+    assert len((tmp_path / "monitor.csv").read_text().splitlines()) == 2 + 8
+
+    _, policy = load_agent(model_file)
+    environment = make_env(GRID, SHORT)
+    try:
+        first = run_episode(environment, policy, seed=1)
+        second = run_episode(environment, policy, seed=1)
+    finally:
+        environment.close()
+    assert first == second

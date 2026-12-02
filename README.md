@@ -53,6 +53,13 @@ uv run python scripts/run_sumo.py scenarios/grid-2x2/runs/week-14/sumo/run.sumoc
 
 The first command writes the junction counts, the network flows and the SUMO input of the run to `scenarios/grid-2x2/runs/week-14/`. What goes into a scenario, what is configured and what is generated, how to run each step on its own and how to use a run from Python is described in [docs/traffic-generation.md](docs/traffic-generation.md).
 
+Train a reinforcement learning agent on the single intersection and compare it with fixed-time control. The full example, with generated traffic, is in [docs/rl.md](docs/rl.md):
+
+```bash
+uv run python scripts/train_agent.py single-intersection --algorithm ppo --timesteps 10000 --output-dir models/ppo-demo
+uv run python scripts/evaluate_agents.py single-intersection --controllers fixed random models/ppo-demo
+```
+
 ## Documentation
 
 | Doc | Contents |
@@ -61,6 +68,7 @@ The first command writes the junction counts, the network flows and the SUMO inp
 | [docs/junction-counts.md](docs/junction-counts.md) | Junction counts: the model of hourly counts per junction, its data, config, script and output |
 | [docs/network-flows.md](docs/network-flows.md) | Network flows: how counts are spread over the roads and turns of a network, config, script and output |
 | [docs/sumo.md](docs/sumo.md) | SUMO scenarios: running them, their files, the available scenarios |
+| [docs/rl.md](docs/rl.md) | Reinforcement learning: the environment, training DQN and PPO agents, comparing them with fixed-time control, results |
 
 Notebooks, opened with `uv run jupyter lab`:
 
@@ -85,8 +93,8 @@ Tests are grouped by what they need:
 
 | Group | What it tests | Where it runs |
 |---|---|---|
-| `tests/main/` | Generator, scripts and scenario files, without SUMO | `CI` workflow, on every pull request |
-| `tests/sumo/` | Scenarios and generated traffic in the real simulator | `SUMO` workflow, when the scenarios, the generator, scripts or SUMO tests change |
+| `tests/main/` | Generator, RL helpers, scripts and scenario files, without SUMO | `CI` workflow, on every pull request |
+| `tests/sumo/` | Scenarios, generated traffic, the RL environment and short training in the real simulator | `SUMO` workflow, when the scenarios, the generator, scripts or SUMO tests change |
 | `tests/notebooks/` | Runs every notebook, needs the downloaded dataset | Only by hand |
 
 `uv run pytest` runs the first two groups. Run the notebooks with `uv run pytest tests/notebooks` when a change could affect them.
@@ -103,10 +111,10 @@ The project is pinned to Python 3.14, the only version used in development and C
 
 | Path | Description |
 |---|---|
-| `src/trafficgen/` | Traffic generator package: junction counts in `counts/`, network flows in `flows/`, SUMO input in `simulation/`, all together in `pipeline.py` |
+| `src/trafficgen/` | Traffic generator package: junction counts in `counts/`, network flows in `flows/`, SUMO input in `simulation/`, all together in `pipeline.py`, reinforcement learning in `rl/` |
 | `data/` | Downloaded and processed data, ignored by git |
 | `scenarios/` | One directory per scenario: SUMO files, traffic generator config, generated runs (ignored by git) |
-| `scripts/` | Downloading data, generating traffic, running simulations |
+| `scripts/` | Downloading data, generating traffic, running simulations, training and evaluating agents |
 | `notebooks/` | Data analysis, model fit and network flows |
 | `tests/` | Automated tests, grouped by what they need |
 | `docs/` | Documentation of the project parts |

@@ -22,6 +22,25 @@ RESERVED_CONTROLLERS = ("network", "random")
 _CONTROLLER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
+def short_path(path: str | Path) -> str:
+    """A path for messages: relative to the working directory when it is inside it."""
+    resolved = Path(path).resolve()
+    try:
+        return str(resolved.relative_to(Path.cwd()))
+    except ValueError:
+        return str(resolved)
+
+
+def traffic_name(route_file: str | Path) -> str:
+    """Name of the traffic of a route or SUMO config file, for messages.
+
+    The name of its run for ``runs/<run>/sumo/``, otherwise of its directory: the scenario
+    for the demo demand.
+    """
+    route = Path(route_file).resolve()
+    return route.parents[1].name if route.parent.name == "sumo" else route.parent.name
+
+
 def find_config(scenario: str) -> Path:
     """Find the SUMO config of a scenario.
 

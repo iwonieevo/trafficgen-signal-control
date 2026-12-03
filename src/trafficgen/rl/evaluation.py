@@ -12,12 +12,16 @@ drivers experience and do not depend on the reward of an agent:
 Vehicles still on the way at the end of an episode are included with the values they have
 reached so far, and counted in ``unfinished``.
 
+Every episode is logged at level INFO, with the ``logging`` logger of this module.
+
 Sources:
 
 - SUMO trip information: https://sumo.dlr.de/docs/Simulation/Output/TripInfo.html
 """
 
+import logging
 import tempfile
+import time
 import xml.etree.ElementTree as ElementTree
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -27,6 +31,10 @@ import numpy as np
 import pandas as pd
 
 from trafficgen.rl.env import MultiSignalControlEnv, SignalControlEnv
+from trafficgen.scenarios import traffic_name
+from trafficgen.timeutils import format_duration
+
+logger = logging.getLogger(__name__)
 
 Policy = Callable[[np.ndarray], Any]
 """Chooses an action for an observation."""
@@ -155,10 +163,23 @@ def evaluate(
     """
     rows = []
     routes: Sequence[Path | None] = route_files if route_files is not None else [None]
+    total = len(controllers) * len(routes) * len(seeds)
+    traffic = f"{len(routes)} route files" if route_files is not None else "drawn route files"
+    logger.info(
+        f"evaluating {len(controllers)} controllers on {traffic} with {len(seeds)} seeds: "
+        f"{total} episodes"
+    )
     for name, (env, policy) in controllers.items():
         for route in routes:
             for seed in seeds:
+                started = time.perf_counter()
                 result = run_episode(env, policy, seed, route)
+                logger.info(
+                    f"[{len(rows) + 1:>{len(str(total))}}/{total}] {name}, "
+                    f"{traffic_name(env.route_file)}, seed {seed}: waiting "
+                    f"{result['waiting_time_s']:.1f} s per vehicle, {result['vehicles']:.0f} "
+                    f"vehicles ({format_duration(time.perf_counter() - started)})"
+                )
                 rows.append(
                     {"controller": name, "seed": seed, "route_file": str(env.route_file), **result}
                 )

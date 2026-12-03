@@ -7,15 +7,23 @@ Described in docs/rl.md.
 
 import argparse
 import json
+import logging
 import sys
+from pathlib import Path
 
 from trafficgen.rl import REWARDS, EnvSettings, make_env, scenario_files
 from trafficgen.rl.training import ALGORITHMS, train_agent
-from trafficgen.scenarios import find_config, new_controller_dir
+from trafficgen.scenarios import find_config, new_controller_dir, short_path
+
+
+def example_traffic(route_file: Path) -> str:
+    """The traffic of a route file as simulate.py takes it: a run directory or a scenario."""
+    route = route_file.resolve()
+    return short_path(route.parents[1]) if route.parent.name == "sumo" else route.parent.name
 
 
 def main() -> None:
-    """Train the agent and print where it was saved."""
+    """Train the agent and print how to use it."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "traffic",
@@ -37,6 +45,7 @@ def main() -> None:
         "--name", help="name of the controller, default: <algorithm>-seed<seed>"
     )
     args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
 
     try:
         runs = [scenario_files(find_config(traffic)) for traffic in args.traffic]
@@ -47,10 +56,9 @@ def main() -> None:
     settings = EnvSettings(num_seconds=args.seconds, reward=args.reward)
 
     env = make_env(runs, settings)
-    model = train_agent(
-        args.algorithm, env, args.timesteps, output_dir, args.seed, args.hyperparameters
-    )
-    print(f"saved {args.algorithm} agent to {model}")
+    train_agent(args.algorithm, env, args.timesteps, output_dir, args.seed, args.hyperparameters)
+    traffic = example_traffic(runs[0].route_file)
+    print(f"simulate it with: uv run python scripts/simulate.py {traffic} --controller {name}")
 
 
 if __name__ == "__main__":

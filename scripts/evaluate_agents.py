@@ -8,13 +8,14 @@ in docs/rl.md.
 """
 
 import argparse
+import logging
 import sys
 from dataclasses import replace
 from pathlib import Path
 
 import pandas as pd
 
-from trafficgen.control import controller_settings, find_controller
+from trafficgen.control import controller_settings, describe_controller, find_controller
 from trafficgen.rl import evaluate, make_env, scenario_files, summarize
 from trafficgen.rl.env import MultiSignalControlEnv, SignalControlEnv
 from trafficgen.rl.evaluation import Policy
@@ -43,9 +44,10 @@ def build_controllers(
     try:
         for name in names:
             controller = find_controller(name, runs[0].net_file)
+            logging.info(f"{name}: {describe_controller(controller)}")
             settings, policy, lights = controller_settings(controller)
             settings = replace(settings, num_seconds=seconds)
-            env = make_env(runs, settings, additional_sumo_cmd="--no-step-log")
+            env = make_env(runs, settings)
             built[name] = (env, policy)
             if lights is not None and lights != list(env.ts_ids):
                 raise ValueError(f"agent {name} was trained for the traffic lights {lights}")
@@ -70,6 +72,7 @@ def main() -> None:
     parser.add_argument("--seconds", type=int, help="episode length, default: last departure")
     parser.add_argument("--output", type=Path, help="CSV file for the results of every episode")
     args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
 
     controllers: dict[str, tuple[Environment, Policy | None]] = {}
     try:
@@ -87,6 +90,7 @@ def main() -> None:
         results.to_csv(args.output, index=False, lineterminator="\n")
     columns = ["episodes", "vehicles", "waiting_time_s", "time_loss_s", "depart_delay_s"]
     with pd.option_context("display.float_format", "{:.1f}".format, "display.width", 120):
+        print("\nmean per vehicle over the episodes of every controller:")
         print(summarize(results)[columns])
 
 

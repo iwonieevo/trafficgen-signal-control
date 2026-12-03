@@ -1,6 +1,7 @@
 """Run the signal control environment, the baselines and short training in SUMO."""
 
 import json
+import logging
 import subprocess
 import sys
 from pathlib import Path
@@ -154,9 +155,21 @@ def test_evaluate_runs_every_controller_on_the_same_episodes():
     ("algorithm", "hyperparameters"),
     [("dqn", {}), ("ppo", {"n_steps": 24, "batch_size": 24})],
 )
-def test_trained_agent_is_saved_and_loaded(tmp_path, algorithm, hyperparameters):
+def test_trained_agent_is_saved_and_loaded(
+    tmp_path, algorithm, hyperparameters, caplog, capfd
+):
+    caplog.set_level(logging.INFO, logger="trafficgen")
     environment = make_env(INTERSECTION, SHORT)
     model_file = train_agent(algorithm, environment, 48, tmp_path, 0, hyperparameters)
+
+    # One line per episode of 24 decisions, and nothing from SUMO or TraCI.
+    messages = caplog.messages
+    assert messages[0].startswith(f"training {algorithm} agent")
+    assert sum(message.lstrip().startswith(("1 ", "2 ")) for message in messages) == 2
+    assert messages[-1].startswith("trained in")
+    printed = capfd.readouterr().out
+    assert "Step #" not in printed
+    assert "Retrying" not in printed
 
     info = json.loads((tmp_path / "training.json").read_text())
     assert info["algorithm"] == algorithm

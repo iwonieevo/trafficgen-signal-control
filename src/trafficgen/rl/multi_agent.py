@@ -36,7 +36,8 @@ class SharedPolicyVecEnv(VecEnv):
     Environment ``i`` is the traffic light ``env.ts_ids[i]``. All lights share one
     simulation, so their episodes start and end together. At the end of an episode the
     simulation is reset at once, and the last observation of each light is returned in
-    ``infos[i]["terminal_observation"]``, as Stable-Baselines3 expects.
+    ``infos[i]["terminal_observation"]``, as Stable-Baselines3 expects. Every ``infos[i]``
+    also holds the system info of sumo-rl, such as ``system_mean_waiting_time``.
     """
 
     def __init__(self, env: MultiSignalControlEnv) -> None:
@@ -65,10 +66,11 @@ class SharedPolicyVecEnv(VecEnv):
         if self._actions is None:
             raise RuntimeError("step_async must be called before step_wait")
         actions = {ts: int(action) for ts, action in zip(self.ts_ids, self._actions, strict=True)}
-        observations, rewards, done, _ = self.env.step(actions)
+        observations, rewards, done, info = self.env.step(actions)
         stacked = self._stack(observations)
         reward_array = np.array([rewards[ts] for ts in self.ts_ids], dtype=np.float32)
-        infos: list[dict[str, Any]] = [{} for _ in self.ts_ids]
+        system = {key: value for key, value in info.items() if key.startswith("system_")}
+        infos: list[dict[str, Any]] = [dict(system) for _ in self.ts_ids]
         if done:
             for index, info in enumerate(infos):
                 info["terminal_observation"] = stacked[index]

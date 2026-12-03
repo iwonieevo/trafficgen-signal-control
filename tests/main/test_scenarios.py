@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from trafficgen import scenarios
-from trafficgen.scenarios import find_config, new_controller_dir
+from trafficgen.scenarios import find_config, new_controller_dir, short_path, traffic_name
 
 SCENARIOS_DIR = Path(__file__).parents[2] / "scenarios"
 SCENARIOS = sorted(path for path in SCENARIOS_DIR.iterdir() if path.is_dir())
@@ -78,3 +78,14 @@ def test_new_controller_dir_replaces_an_earlier_one(tmp_path):
 def test_new_controller_dir_rejects_reserved_and_unsafe_names(tmp_path, name):
     with pytest.raises(ValueError):
         new_controller_dir(tmp_path / "grid.net.xml", name)
+
+
+def test_traffic_is_named_after_its_run_or_scenario(tmp_path):
+    assert traffic_name(tmp_path / "runs" / "week-14" / "sumo" / "routes.rou.xml") == "week-14"
+    assert traffic_name(tmp_path / "grid-2x2" / "grid.rou.xml") == "grid-2x2"
+
+
+def test_short_path_is_relative_to_the_working_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert short_path(tmp_path / "runs" / "a") == str(Path("runs") / "a")
+    assert short_path(tmp_path.parent) == str(tmp_path.parent.resolve())

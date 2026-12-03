@@ -129,6 +129,8 @@ assert not result.differences
 
 `trafficgen.scenarios` finds the config of a scenario and the directory of its controllers.
 
+The scripts print what they do, such as the controller, the progress of training and of every episode, with Python's `logging`, at level INFO of the logger `trafficgen`. From code nothing is shown by default; `logging.basicConfig(level=logging.INFO, format="%(message)s")` shows the same messages. What SUMO and TraCI print while starting is hidden; errors of SUMO still appear.
+
 ## Related scripts
 
 | Script | Use it for |

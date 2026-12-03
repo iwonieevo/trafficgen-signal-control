@@ -32,9 +32,12 @@ Sources:
 - Gymnasium API: https://gymnasium.farama.org/api/env/
 """
 
+import contextlib
+import io
 import os
+import sys
 import xml.etree.ElementTree as ElementTree
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -206,6 +209,37 @@ def _no_whitespace(path: str) -> str:
     return path
 
 
+@contextlib.contextmanager
+def _quiet(processes: bool = False) -> Iterator[None]:
+    """Hide what TraCI prints while it connects to SUMO, such as ``Retrying in 1 seconds``.
+
+    Args:
+        processes: Also hide the standard output of SUMO processes started meanwhile.
+            sumo-rl starts SUMO once with only the network, to read the traffic lights,
+            and that process prints its step log. Errors go to standard error and stay
+            visible.
+    """
+    sys.stdout.flush()
+    saved: int | None = None
+    if processes:
+        try:
+            saved = os.dup(1)
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, 1)
+            os.close(devnull)
+        except OSError:  # No standard output to redirect.
+            if saved is not None:
+                os.close(saved)
+            saved = None
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            yield
+    finally:
+        if saved is not None:
+            os.dup2(saved, 1)
+            os.close(saved)
+
+
 class _Episodes:
     """What the single and multi agent environments share: network, routes and episodes.
 
@@ -231,32 +265,35 @@ class _Episodes:
         self.route_file = self.route_files[0]
         self._rng = np.random.default_rng()
 
-        base_cmd: str | None = sumo_rl_options.pop("additional_sumo_cmd", None)
+        # Without the step log SUMO prints only warnings, not a line per 100 simulated seconds.
+        extra = sumo_rl_options.pop("additional_sumo_cmd", None) or ""
+        base_cmd = f"--no-step-log {extra}"
         if self.settings.additional_files:
             paths = [_no_whitespace(str(Path(p).resolve())) for p in self.settings.additional_files]
             option = f"--additional-files {','.join(paths)}"
-            base_cmd = f"{base_cmd} {option}" if base_cmd else option
-        self._base_sumo_cmd = base_cmd
+            base_cmd = f"{base_cmd} {option}"
+        self._base_sumo_cmd = base_cmd.strip()
 
         set_sumo_home()
         from sumo_rl import SumoEnvironment
 
-        self.sumo_env = SumoEnvironment(
-            net_file=str(self.net_file),
-            route_file=str(self.route_file),
-            single_agent=single_agent,
-            use_gui=self.settings.gui,
-            num_seconds=self.episode_seconds(self.route_file),
-            delta_time=self.settings.delta_time,
-            yellow_time=self.settings.yellow_time,
-            min_green=self.settings.min_green,
-            max_green=self.settings.max_green,
-            reward_fn=self.settings.reward,
-            fixed_ts=self.settings.fixed_time,
-            sumo_warnings=False,
-            additional_sumo_cmd=base_cmd,
-            **sumo_rl_options,
-        )
+        with _quiet(processes=True):
+            self.sumo_env = SumoEnvironment(
+                net_file=str(self.net_file),
+                route_file=str(self.route_file),
+                single_agent=single_agent,
+                use_gui=self.settings.gui,
+                num_seconds=self.episode_seconds(self.route_file),
+                delta_time=self.settings.delta_time,
+                yellow_time=self.settings.yellow_time,
+                min_green=self.settings.min_green,
+                max_green=self.settings.max_green,
+                reward_fn=self.settings.reward,
+                fixed_ts=self.settings.fixed_time,
+                sumo_warnings=False,
+                additional_sumo_cmd=self._base_sumo_cmd,
+                **sumo_rl_options,
+            )
 
     def prepare(self, seed: int | None, options: dict[str, Any] | None) -> int:
         """Choose the route file of the next episode and return its SUMO seed."""
@@ -278,13 +315,12 @@ class _Episodes:
     def episode_seconds(self, route_file: Path) -> int:
         return self.settings.num_seconds or last_departure(route_file)
 
-    def _sumo_cmd(self, tripinfo: str | Path | None) -> str | None:
+    def _sumo_cmd(self, tripinfo: str | Path | None) -> str:
         """Extra SUMO options of an episode."""
         if tripinfo is None:
             return self._base_sumo_cmd
         path = _no_whitespace(str(Path(tripinfo).resolve()))
-        option = f"--tripinfo-output {path} --tripinfo-output.write-unfinished"
-        return f"{self._base_sumo_cmd} {option}" if self._base_sumo_cmd else option
+        return f"{self._base_sumo_cmd} --tripinfo-output {path} --tripinfo-output.write-unfinished"
 
 
 class SignalControlEnv(gym.Wrapper):
@@ -347,7 +383,9 @@ class SignalControlEnv(gym.Wrapper):
         self, *, seed: int | None = None, options: dict[str, Any] | None = None
     ) -> tuple[Any, dict[str, Any]]:
         """Start a new episode, see the class docstring for ``seed`` and ``options``."""
-        return self.env.reset(seed=self._episodes.prepare(seed, options))
+        seed = self._episodes.prepare(seed, options)
+        with _quiet():
+            return self.env.reset(seed=seed)
 
     def step(self, action: Any) -> tuple[Any, float, bool, bool, dict[str, Any]]:
         """Apply an action. With ``fixed_time`` the action is ignored."""
@@ -440,7 +478,9 @@ class MultiSignalControlEnv:
         Returns:
             The observation of every traffic light, and an empty info dict.
         """
-        result = self.unwrapped.reset(seed=self._episodes.prepare(seed, options))
+        seed = self._episodes.prepare(seed, options)
+        with _quiet():
+            result = self.unwrapped.reset(seed=seed)
         observations = result[0] if isinstance(result, tuple) else result
         self._observations = {ts: observations[ts] for ts in self.ts_ids}
         return dict(self._observations), {}

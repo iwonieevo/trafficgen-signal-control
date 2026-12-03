@@ -11,10 +11,12 @@ controllers/ directory of the scenario. Described in docs/simulation.md.
 """
 
 import argparse
+import logging
 import sys
 from pathlib import Path
 
 from trafficgen.control import DEFAULT_GUI_DELAY_MS, DEFAULT_SEED, replay, simulate
+from trafficgen.scenarios import short_path
 
 MEASURES = (
     ("vehicles", "vehicles", "{:.0f}"),
@@ -61,6 +63,7 @@ def main() -> None:
         help=f"with --gui: milliseconds per simulated second (default {DEFAULT_GUI_DELAY_MS})",
     )
     args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
 
     if (args.traffic is None) == (args.replay is None):
         parser.error("give either the traffic to simulate or --replay SIM_DIR")
@@ -73,12 +76,12 @@ def main() -> None:
         if args.replay is None:
             simulation = simulate(args.traffic, args.controller, args.seed, args.gui, args.delay)
             record = simulation.record
-            print(f"{record['controller']['name']}, seed {record['seed']}:")
+            print(f"measures of {record['controller']['name']}, seed {record['seed']}:")
             print_measures(record["measures"])
             if simulation.sim_dir is None:
                 print("not stored: the demo demand of a scenario has no run to store into")
             else:
-                print(f"saved to {simulation.sim_dir}")
+                print(f"saved to {short_path(simulation.sim_dir)}")
         else:
             result = replay(args.replay, args.gui, args.delay)
             print(f"replay of {result.record['controller']['name']}, seed {result.record['seed']}:")

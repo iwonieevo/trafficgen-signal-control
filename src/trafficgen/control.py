@@ -32,9 +32,11 @@ checks that the measures come out the same.
 
 import hashlib
 import json
+import logging
 import math
 import subprocess
 import tempfile
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -53,8 +55,13 @@ from trafficgen.scenarios import (
     config_inputs,
     controllers_dir,
     find_config,
+    short_path,
+    traffic_name,
 )
 from trafficgen.simulation.tools import find_sumo_program
+from trafficgen.timeutils import format_duration
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_SEED = 1000
 DEFAULT_GUI_DELAY_MS = 50
@@ -152,6 +159,33 @@ def find_controller(name: str, net_file: Path) -> Controller:
     raise ValueError(f"unknown controller {name!r} for {net_file.name}. Available: {available}")
 
 
+def describe_controller(controller: Controller) -> str:
+    """Describe a controller in a few words for messages, from its ``tuning.json`` or
+    ``training.json`` when it has one."""
+    if controller.kind == "network":
+        return "the signal programs of the network"
+    if controller.kind == "random":
+        return "a random green phase at every decision"
+    assert controller.path is not None
+    if controller.kind == "program":
+        info = _read_json(controller.path.parent / "tuning.json")
+        text = "tuned fixed-time programs"
+        if "cycle_s" in info:
+            text += f", cycle {info['cycle_s']} s"
+        if "run" in info:
+            text += f", tuned on {Path(info['run']).name}"
+        return text
+    info = _read_json(controller.path / "training.json")
+    text = f"{info.get('algorithm', 'trained')} agent"
+    if "total_timesteps" in info:
+        text += f", trained for {info['total_timesteps']} decisions"
+    names = sorted({traffic_name(route) for route in info.get("route_files", [])})
+    if names:
+        more = f" and {len(names) - 3} more" if len(names) > 3 else ""
+        text += " on " + ", ".join(names[:3]) + more
+    return text
+
+
 def controller_settings(
     controller: Controller, gui: bool = False
 ) -> tuple[EnvSettings, Policy | None, list[str] | None]:
@@ -176,11 +210,11 @@ def controller_settings(
         )
     if controller.kind == "agent":
         assert controller.path is not None
+        logger.info(f"loading the agent {controller.name}, PyTorch takes a few seconds")
         from trafficgen.rl.training import load_agent  # PyTorch takes a few seconds to load.
 
         _, policy = load_agent(controller.path)
-        info_file = controller.path / "training.json"
-        info = json.loads(info_file.read_text()) if info_file.is_file() else {}
+        info = _read_json(controller.path / "training.json")
         trained = info.get("env_settings", {})
         own = {key: trained[key] for key in AGENT_SETTINGS if key in trained}
         return EnvSettings(gui=gui, **own), policy, info.get("traffic_lights")
@@ -268,6 +302,7 @@ def replay(sim_dir: Path, gui: bool = False, delay_ms: int = DEFAULT_GUI_DELAY_M
     record_file = sim_dir / SIMULATION_FILE
     if not record_file.is_file():
         raise ValueError(f"not a simulation, {record_file} is missing")
+    logger.info(f"replaying {short_path(sim_dir)}")
     record = json.loads(record_file.read_text())
     config, _ = find_traffic((sim_dir / record["run"]).resolve())
 
@@ -299,6 +334,20 @@ def _run(
     config: Path, controller: Controller, seed: int, gui: bool, delay_ms: int, tripinfo: Path
 ) -> dict[str, Any]:
     """Run one simulation and return its length, settings and measures, as stored."""
+    where = f"in sumo-gui, {delay_ms} ms per simulated second" if gui else "headless"
+    logger.info(
+        f"simulating {traffic_name(config)} with {controller.name} "
+        f"({describe_controller(controller)}), seed {seed}, {where}"
+    )
+    started = time.perf_counter()
+    outcome = _run_controller(config, controller, seed, gui, delay_ms, tripinfo)
+    logger.info(f"simulated in {format_duration(time.perf_counter() - started)}")
+    return outcome
+
+
+def _run_controller(
+    config: Path, controller: Controller, seed: int, gui: bool, delay_ms: int, tripinfo: Path
+) -> dict[str, Any]:
     net_file = _network(config)
     if count_traffic_lights(net_file) == 0:
         if controller.kind != "network":
@@ -308,9 +357,7 @@ def _run(
 
     files = scenario_files(config)
     settings, policy, lights = controller_settings(controller, gui)
-    # Without the step log SUMO prints only warnings, not a line per 100 simulated seconds.
-    sumo_cmd = f"--no-step-log --delay {delay_ms}" if gui else "--no-step-log"
-    env = make_env(files, settings, additional_sumo_cmd=sumo_cmd)
+    env = make_env(files, settings, additional_sumo_cmd=f"--delay {delay_ms}" if gui else None)
     try:
         if lights is not None and lights != list(env.ts_ids):
             raise ValueError(
@@ -361,6 +408,10 @@ def _network(config: Path) -> Path:
 
 def _json_measures(measures: dict[str, float]) -> dict[str, float | None]:
     return {key: None if math.isnan(value) else value for key, value in measures.items()}
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text()) if path.is_file() else {}
 
 
 def _checksum(path: Path) -> str:

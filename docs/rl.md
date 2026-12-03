@@ -70,6 +70,23 @@ uv run python scripts/train_agent.py <traffic> [<traffic> ...] --algorithm dqn|p
 | `--reward` | `diff-waiting-time` (default), `average-speed`, `queue` or `pressure` |
 | `--hyperparameters` | Changes to the default hyperparameters as JSON, for example `'{"learning_rate": 0.0005}'` |
 
+It prints what it trains on, then one line per training episode and where the agent was saved:
+
+```text
+training dqn agent dqn-x12: 57600 decisions, seed 0
+  network     scenarios/grid-2x2/grid.net.xml, traffic lights A0, A1, B0, B1
+  traffic     10 route files, one per episode: train-x12-0403-10, ...
+  episodes    3597 s, a decision every 5 s per light: 2880 decisions per episode, about 20.0 episodes
+  reward      diff-waiting-time
+  output      scenarios/grid-2x2/controllers/dqn-x12
+per episode: mean waiting time of the vehicles in the network and mean number of stopped vehicles, both lower is better
+episode        decisions    waiting   stopped      elapsed         left
+      1       2880   5%      2.3 s       9.0         43 s  13 min 37 s
+...
+```
+
+`waiting` and `stopped` are means over the decisions of the episode, for the whole network, as sumo-rl reports them. They fall as the agent learns, but differ between route files, so compare episodes on the same traffic, or use `evaluate_agents.py` for the measures of [Evaluation](#evaluation). The total reward is not shown: the default reward, the change in waiting time, sums up to about 0 over an episode. PPO trains in whole rollouts of `n_steps` decisions per light, so it can run a little past `--timesteps`; the first line says by how much.
+
 A trained agent is a directory with `model.zip`, `training.json` (algorithm, hyperparameters, traffic lights, traffic, settings, training time) and `monitor.csv` (the total reward and length of every training episode, for a learning curve).
 
 ### evaluate_agents.py
@@ -88,7 +105,7 @@ uv run python scripts/evaluate_agents.py <traffic> [<traffic> ...] [options]
 | `--seconds` | Episode length. Default: the last departure of each route file |
 | `--output` | CSV file with one row per controller, route file and seed |
 
-Trained agents run with the settings they were trained with. One run with one controller, stored and replayable, also in sumo-gui, is `scripts/simulate.py`, see [simulation.md](simulation.md).
+It prints each controller, then every episode with its waiting time as it finishes, then the table. Trained agents run with the settings they were trained with. One run with one controller, stored and replayable, also in sumo-gui, is `scripts/simulate.py`, see [simulation.md](simulation.md).
 
 ## Environment
 

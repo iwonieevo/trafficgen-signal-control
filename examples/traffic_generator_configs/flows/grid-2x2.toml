@@ -1,0 +1,24 @@
+# Network flows config: the four junctions J1 to J4 on the 2x2 grid.
+# Paths are relative to this file. See docs/network-flows.md.
+
+network = "../../nets/grid-2x2.net.xml"
+turn_preferences = { right = 0.15, straight = 0.7, left = 0.15 }
+
+[[junctions]]
+id = "J1"
+node = "A0"  # bottom left
+
+[[junctions]]
+id = "J2"
+node = "B0"  # bottom right
+
+[[junctions]]
+id = "J3"
+node = "A1"  # top left
+
+[[junctions]]
+id = "J4"
+node = "B1"  # top right
+
+[flows]
+tolerance_vph = 0.5

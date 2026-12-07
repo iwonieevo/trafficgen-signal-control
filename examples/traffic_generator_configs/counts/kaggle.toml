@@ -1,0 +1,19 @@
+# Junction counts config: the four junctions of the Kaggle dataset.
+# Download the data first: uv run python scripts/download_kaggle_data.py
+# Paths are relative to this file. See docs/junction-counts.md.
+
+[[junctions]]
+id = "J1"
+data = "../../../data/processed/kaggle_junction_1.csv"
+
+[[junctions]]
+id = "J2"
+data = "../../../data/processed/kaggle_junction_2.csv"
+
+[[junctions]]
+id = "J3"
+data = "../../../data/processed/kaggle_junction_3.csv"
+
+[[junctions]]
+id = "J4"
+data = "../../../data/processed/kaggle_junction_4.csv"

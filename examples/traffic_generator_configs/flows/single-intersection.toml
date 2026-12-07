@@ -1,0 +1,10 @@
+# Network flows config: junction J1 at the single intersection. Counts may have more
+# columns than this config has junctions; only J1 is used. Without turn_preferences, the
+# defaults apply: right 0.15, straight 0.7, left 0.15.
+# Paths are relative to this file. See docs/network-flows.md.
+
+network = "../../nets/single-intersection.net.xml"
+
+[[junctions]]
+id = "J1"
+node = "J0"

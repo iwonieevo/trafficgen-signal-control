@@ -20,8 +20,11 @@ venv/
 /data/raw/
 /data/processed/
 
-# Controllers made for a scenario (tuned programs, trained agents), models and checkpoints
-/scenarios/*/controllers/
+# Example outputs are committed as configs only: records and intermediate files stay local
+/examples/**/*.json
+/examples/**/generation/
+
+# Models and checkpoints
 /models/
 /checkpoints/
 *.pt
@@ -37,9 +40,7 @@ venv/
 *.log
 events.out.tfevents.*
 
-# Simulation and experiment outputs
-/scenarios/*/runs/
-/results/
+# Generated traffic, controllers, simulations and experiment outputs
 /outputs/
 /plots/
 *.output.xml

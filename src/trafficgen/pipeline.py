@@ -1,171 +1,227 @@
-"""The whole traffic generation in one call: junction counts, network flows and SUMO input.
+"""The two steps of the traffic generator, each one call that writes one output directory.
 
-Everything of a run is written to one directory, by convention
-``scenarios/<name>/runs/<run>/``:
+1. ``generate_counts``: hourly counts per junction, sampled from models fitted on the
+   historical data named in a counts config. Writes::
 
-- ``counts.csv``: hourly counts per junction.
-- ``flows/``: the tables of the network flows.
-- ``sumo/``: the SUMO input, with ``run.sumocfg`` ready to start.
-- ``run.json``: the config, the seed and the other settings of the run.
+       counts.csv      hourly counts, one column per junction
+       counts.json     record: the config, data files, time range, seed and scale
+
+2. ``generate_flows``: counts from any source spread over the roads and turns of the network
+   of a flows config, and turned into vehicles with routes. Writes::
+
+       simulation.sumocfg   SUMO config: the network and the routes, relative paths
+       routes.rou.xml       every vehicle with its departure time and route
+       flows.json           record: the config, network, counts, seed and departures
+       generation/          what was used to make the routes, kept to inspect them:
+         flows/*.csv          the tables of the network flows
+         jtrrouter/*.xml      the flow and turn files that jtrrouter read
+
+The steps do not need each other: counts can come from anywhere, and a SUMO config with
+routes can be written by hand. Without an output directory a step only returns its result
+and writes nothing. Records hold absolute paths; they are outputs and never read back.
 """
 
 import json
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-import numpy as np
 import pandas as pd
 
 from trafficgen.counts.config import fit_count_models, load_counts_config
 from trafficgen.counts.sampling import sample_junctions
-from trafficgen.flows.config import load_network_config
-from trafficgen.flows.network import NetworkConfig
+from trafficgen.data import load_junction_counts
+from trafficgen.flows.config import load_flows_config
 from trafficgen.flows.result import NetworkFlows
 from trafficgen.flows.solver import FlowSolver
-from trafficgen.simulation.config import SumoConfig, load_sumo_config
-from trafficgen.simulation.feed import (
-    SUMO_MAX_SEED,
-    SumoInput,
-    check_through_shares,
-    write_sumo_input,
-)
+from trafficgen.routes.feed import CONFIG_FILE, write_sumo_input
+from trafficgen.routes.files import Departures
 from trafficgen.timeutils import TimeLike
+
+COUNTS_FILE = "counts.csv"
+COUNTS_RECORD = "counts.json"
+FLOWS_RECORD = "flows.json"
+GENERATION_DIR = "generation"
+DEFAULT_SEED = 1
 
 
 @dataclass(frozen=True)
-class GeneratedTraffic:
-    """Everything one run of the traffic generation produced.
+class GeneratedCounts:
+    """The result of ``generate_counts``.
 
     Attributes:
         counts: Hourly counts per junction, the index is the hour.
-        flows: The network flows for the counts.
-        sumo: The SUMO input. ``sumo.net_file`` and ``sumo.route_file`` are what a
-            simulation or an RL environment loads, ``sumo.config_file`` runs both in SUMO.
-        seed: Seed of the run. The same config, counts or time range, and seed give the
-            same files.
-        output_dir: Directory of the run.
+        record: What was generated and how, as in ``counts.json``.
+        output_dir: Directory the counts were written to, or None.
     """
 
     counts: pd.DataFrame
+    record: dict[str, Any]
+    output_dir: Path | None
+
+
+@dataclass(frozen=True)
+class GeneratedFlows:
+    """The result of ``generate_flows``.
+
+    Attributes:
+        flows: The network flows of the counts.
+        vehicles: Number of vehicles in the routes.
+        record: What was generated and how, as in ``flows.json``.
+        output_dir: Directory the SUMO config and routes were written to, or None.
+    """
+
     flows: NetworkFlows
-    sumo: SumoInput
-    seed: int
-    output_dir: Path
+    vehicles: int
+    record: dict[str, Any]
+    output_dir: Path | None
+
+    @property
+    def config_file(self) -> Path | None:
+        """The SUMO config, ``simulation.sumocfg``, or None when nothing was written."""
+        return None if self.output_dir is None else self.output_dir / CONFIG_FILE
 
 
-def generate_traffic(
+def generate_counts(
     config_path: str | Path,
     start: TimeLike,
     end: TimeLike,
-    output_dir: str | Path,
-    seed: int | None = None,
-    scale: float | None = None,
-) -> GeneratedTraffic:
-    """Generate counts, flows and SUMO input for a time range.
+    seed: int = DEFAULT_SEED,
+    scale: float = 1.0,
+    output_dir: str | Path | None = None,
+) -> GeneratedCounts:
+    """Sample hourly counts for the junctions of a counts config.
 
     Args:
-        config_path: TOML config with the sections of all three steps.
+        config_path: Counts config, see ``trafficgen.counts.config``.
         start: First hour.
         end: Hour after the last one.
-        output_dir: Directory of the run. It is created if needed.
-        seed: Seed of the counts and of the routes. A random one is drawn if None, and
-            returned in the result.
-        scale: Multiplier of the volume. The ``scale`` of ``[counts]`` if None.
+        seed: Seed of the sampling.
+        scale: Multiplier of the volume.
+        output_dir: Directory for ``counts.csv`` and ``counts.json``, see
+            ``prepare_output_dir``. Nothing is written if None.
 
     Returns:
-        The counts, the flows, the SUMO input and the seed.
+        The counts and their record.
 
     Raises:
-        ValueError: If the config is invalid.
-        RuntimeError: If ``jtrrouter`` fails.
-        FileNotFoundError: If SUMO is not installed.
+        ValueError: If the config, the time range or the output directory is invalid.
+        FileNotFoundError: If the data of a junction is missing.
     """
-    seed = random_seed() if seed is None else seed
-    counts_config = load_counts_config(config_path)
-    network, sumo_config = _load_network_and_sumo(config_path)
-    scale = counts_config.settings.scale if scale is None else scale
-    counts = sample_junctions(fit_count_models(counts_config), start, end, seed=seed, scale=scale)
-    return _generate(
-        network,
-        sumo_config,
-        counts,
-        Path(output_dir),
-        seed,
-        {"config": config_path, "scale": scale},
-    )
-
-
-def traffic_from_counts(
-    config_path: str | Path,
-    counts: pd.DataFrame,
-    output_dir: str | Path,
-    seed: int | None = None,
-) -> GeneratedTraffic:
-    """Generate flows and SUMO input for given counts, from any source.
-
-    Args:
-        config_path: TOML config. The junction counts part is not read.
-        counts: Hourly counts with one column per junction and the hours as index.
-        output_dir: Directory of the run. It is created if needed.
-        seed: Seed of the routes. A random one is drawn if None.
-
-    Returns:
-        The counts, the flows, the SUMO input and the seed.
-
-    Raises:
-        ValueError: If the config or the counts are invalid.
-        RuntimeError: If ``jtrrouter`` fails.
-        FileNotFoundError: If SUMO is not installed.
-    """
-    seed = random_seed() if seed is None else seed
-    network, sumo_config = _load_network_and_sumo(config_path)
-    return _generate(network, sumo_config, counts, Path(output_dir), seed, {"config": config_path})
-
-
-def random_seed() -> int:
-    """Draw a seed that SUMO accepts, for a run without a given seed."""
-    return int(np.random.default_rng().integers(SUMO_MAX_SEED))
-
-
-def _load_network_and_sumo(config_path: str | Path) -> tuple[NetworkConfig, SumoConfig]:
-    """Read and check the network and SUMO parts before anything is generated.
-
-    Raises:
-        ValueError: If either part is invalid or a road has a through share below 1.
-    """
-    network = load_network_config(config_path)
-    sumo_config = load_sumo_config(config_path)
-    try:
-        check_through_shares({road.id: road.through_share for road in network.roads})
-    except ValueError as error:
-        raise ValueError(f"{config_path}: {error}") from None
-    return network, sumo_config
-
-
-def _generate(
-    network: NetworkConfig,
-    sumo_config: SumoConfig,
-    counts: pd.DataFrame,
-    output_dir: Path,
-    seed: int,
-    settings: dict[str, object],
-) -> GeneratedTraffic:
-    """Compute the flows for the counts and write all files of the run."""
-    flows = FlowSolver(network).solve(counts)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    counts.to_csv(output_dir / "counts.csv", lineterminator="\n")
-    flows.write_tables(output_dir / "flows")
-    sumo = write_sumo_input(
-        flows, sumo_config.net_file, output_dir / "sumo", seed, sumo_config.settings.departures
-    )
-    run = {
-        "config": str(Path(str(settings["config"])).resolve()),
+    if not scale > 0:
+        raise ValueError(f"scale must be positive, not {scale}")
+    config = load_counts_config(config_path)
+    directory = prepare_output_dir(output_dir, COUNTS_RECORD)
+    counts = sample_junctions(fit_count_models(config), start, end, seed=seed, scale=scale)
+    record = {
+        "config": _absolute(config_path),
+        "data": {junction.id: junction.data.as_posix() for junction in config.junctions},
         "start": str(counts.index[0]),
         "end": str(counts.index[-1] + pd.Timedelta(hours=1)),
         "seed": seed,
-        "scale": settings.get("scale"),
-        "departures": sumo_config.settings.departures,
-        "vehicles": sumo.vehicles,
+        "scale": scale,
     }
-    (output_dir / "run.json").write_text(json.dumps(run, indent=2) + "\n")
-    return GeneratedTraffic(counts=counts, flows=flows, sumo=sumo, seed=seed, output_dir=output_dir)
+    if directory is not None:
+        counts.to_csv(directory / COUNTS_FILE, lineterminator="\n")
+        _write_record(directory / COUNTS_RECORD, record)
+    return GeneratedCounts(counts=counts, record=record, output_dir=directory)
+
+
+def generate_flows(
+    config_path: str | Path,
+    counts: pd.DataFrame | str | Path,
+    seed: int = DEFAULT_SEED,
+    departures: Departures = "poisson",
+    output_dir: str | Path | None = None,
+) -> GeneratedFlows:
+    """Spread counts over the network of a flows config and write the SUMO input.
+
+    Args:
+        config_path: Flows config, see ``trafficgen.flows.config``.
+        counts: Hourly counts with one column per junction and the hours as index, or a
+            CSV file of them, such as ``counts.csv`` of ``generate_counts``.
+        seed: Seed of the departures and turns of the vehicles, drawn by ``jtrrouter``.
+        departures: ``poisson`` or ``uniform``, see ``trafficgen.routes.files.Departures``.
+        output_dir: Directory of the output, see the module docstring and
+            ``prepare_output_dir``. Nothing is kept if None.
+
+    Returns:
+        The flows, the number of vehicles and the record.
+
+    Raises:
+        ValueError: If the config, the counts or the output directory is invalid.
+        RuntimeError: If ``jtrrouter`` fails.
+        FileNotFoundError: If SUMO is not installed.
+    """
+    counts_file = None
+    if not isinstance(counts, pd.DataFrame):
+        counts_file = Path(counts)
+        if not counts_file.is_file():
+            raise ValueError(f"counts file not found: {counts_file}")
+        counts = load_junction_counts(counts_file)
+    config = load_flows_config(config_path)
+    directory = prepare_output_dir(output_dir, FLOWS_RECORD)
+
+    flows = FlowSolver(config.network).solve(counts)
+    with tempfile.TemporaryDirectory() as temporary:
+        target = directory if directory is not None else Path(temporary)
+        generation = target / GENERATION_DIR
+        flows.write_tables(generation / "flows")
+        sumo = write_sumo_input(
+            flows, config.net_file, target, seed, departures, work_dir=generation / "jtrrouter"
+        )
+    record = {
+        "config": _absolute(config_path),
+        "network": config.net_file.as_posix(),
+        "counts": None if counts_file is None else _absolute(counts_file),
+        "start": str(counts.index[0]),
+        "end": str(counts.index[-1] + pd.Timedelta(hours=1)),
+        "seed": seed,
+        "departures": departures,
+        "vehicles": sumo.vehicles,
+        "adjusted_hours": len(flows.adjusted_hours),
+    }
+    if directory is not None:
+        _write_record(directory / FLOWS_RECORD, record)
+    return GeneratedFlows(flows=flows, vehicles=sumo.vehicles, record=record, output_dir=directory)
+
+
+def prepare_output_dir(output_dir: str | Path | None, record_name: str) -> Path | None:
+    """Check and create the output directory of a step.
+
+    A directory is only written into when it is new or empty, or when it holds an earlier
+    output of the same step, recognized by its record. Its files are then replaced. So a
+    mistyped path never overwrites unrelated files.
+
+    Args:
+        output_dir: The directory, or None for no output.
+        record_name: Name of the record file of the step, such as ``counts.json``.
+
+    Returns:
+        The directory, or None.
+
+    Raises:
+        ValueError: If the path is a file, or a directory with other content.
+    """
+    if output_dir is None:
+        return None
+    directory = Path(output_dir)
+    if directory.exists():
+        if not directory.is_dir():
+            raise ValueError(f"output directory is a file: {directory}")
+        if any(directory.iterdir()) and not (directory / record_name).is_file():
+            raise ValueError(
+                f"output directory {directory} is not empty and holds no {record_name}: "
+                "choose a new or empty directory"
+            )
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
+def _absolute(path: str | Path) -> str:
+    return Path(path).resolve().as_posix()
+
+
+def _write_record(path: Path, record: dict[str, Any]) -> None:
+    path.write_text(json.dumps(record, indent=2) + "\n")

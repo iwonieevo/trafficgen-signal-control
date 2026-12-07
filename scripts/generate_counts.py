@@ -1,68 +1,53 @@
-"""Generate hourly vehicle counts for the junctions of a config and write them as CSV.
+"""Step 2 (optional): generate hourly vehicle counts for the junctions of a counts config.
 
-The output has a ``datetime`` column and one column per junction, the input format of
-scripts/generate_flows.py.
+The counts are sampled from models fitted on the historical data of every junction. With
+--output-dir they are written as counts.csv, with a datetime column and one column per
+junction, the input of generate_flows.py, together with the record counts.json. Without it
+they are only printed. Counts from any other source in the same format work as well.
+Described in docs/junction-counts.md.
 """
 
 import argparse
 import sys
 from pathlib import Path
 
-from trafficgen import fit_count_models, load_counts_config, sample_junctions
-
-
-def parse_args() -> argparse.Namespace:
-    """Parse the command line arguments.
-
-    Returns:
-        The parsed arguments.
-    """
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, required=True, help="TOML config file")
-    parser.add_argument(
-        "--junction",
-        action="append",
-        default=None,
-        help="junction id from the config; repeat for several (default: all)",
-    )
-    parser.add_argument("--start", required=True, help="first hour, e.g. 2017-04-03T00:00")
-    parser.add_argument("--end", required=True, help="hour after the last one (exclusive)")
-    parser.add_argument("--seed", type=int, default=None, help="seed for reproducible output")
-    parser.add_argument(
-        "--scale", type=float, default=None, help="multiplier of the volume (default: config)"
-    )
-    parser.add_argument("--output", type=Path, default=None, help="CSV file (default: stdout)")
-    return parser.parse_args()
+from trafficgen.paths import short_path
+from trafficgen.pipeline import DEFAULT_SEED, generate_counts
 
 
 def main() -> None:
-    """Fit the junction models from the config and write the generated counts.
+    """Generate the counts, then write or print them."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("config", type=Path, help="counts config, a TOML file")
+    parser.add_argument("--start", required=True, help="first hour, e.g. 2017-04-03T00:00")
+    parser.add_argument(
+        "--end", required=True, help="hour after the last one, e.g. 2017-04-04T00:00"
+    )
+    parser.add_argument(
+        "--seed", type=int, default=DEFAULT_SEED, help=f"seed (default {DEFAULT_SEED})"
+    )
+    parser.add_argument(
+        "--scale", type=float, default=1.0, help="multiplier of the volume (default 1)"
+    )
+    parser.add_argument(
+        "--output-dir", type=Path, help="directory for counts.csv and counts.json (default: print)"
+    )
+    args = parser.parse_args()
 
-    All junctions of the config are always sampled together, so the counts of a junction
-    do not depend on which junctions ``--junction`` selects.
-
-    Raises:
-        SystemExit: If the config is invalid or a junction is unknown.
-    """
-    args = parse_args()
     try:
-        config = load_counts_config(args.config)
-    except ValueError as error:
-        sys.exit(str(error))
-    selected = args.junction or config.junction_ids
-    unknown = [junction for junction in selected if junction not in config.junction_ids]
-    if unknown:
-        known = ", ".join(config.junction_ids)
-        sys.exit(f"Unknown junction {unknown[0]!r}. Available: {known}")
+        result = generate_counts(
+            args.config, args.start, args.end, args.seed, args.scale, args.output_dir
+        )
+    except (ValueError, FileNotFoundError) as error:
+        sys.exit(f"error: {error}")
 
-    scale = config.settings.scale if args.scale is None else args.scale
-    models = fit_count_models(config)
-    counts = sample_junctions(models, args.start, args.end, seed=args.seed, scale=scale)
-    if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-    # A fixed line ending: on Windows, text mode stdout would otherwise turn \r\n into \r\r\n.
-    target = args.output if args.output else sys.stdout
-    counts[selected].to_csv(target, lineterminator="\n")
+    if result.output_dir is None:
+        # A fixed line ending: on Windows, text mode stdout would turn \r\n into \r\r\n.
+        result.counts.to_csv(sys.stdout, lineterminator="\n")
+        return
+    counts = result.counts
+    print(f"{len(counts)} hours of {', '.join(counts.columns)}, seed {args.seed}")
+    print(f"saved to {short_path(result.output_dir)}")
 
 
 if __name__ == "__main__":

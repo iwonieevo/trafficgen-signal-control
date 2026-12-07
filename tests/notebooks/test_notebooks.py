@@ -1,7 +1,8 @@
-"""Run every notebook from start to end. These tests need the downloaded dataset.
+"""Run every notebook from start to end. The notebooks download the dataset if it is missing.
 
-This group is not in the pytest testpaths, so neither `uv run pytest` nor CI runs it.
-Run it with `uv run pytest tests/notebooks`.
+This group is not in the pytest testpaths, so neither `uv run pytest` nor CI runs it: it
+takes several minutes and, on the first run, network access. Run it with
+`uv run pytest tests/notebooks`.
 """
 
 import subprocess

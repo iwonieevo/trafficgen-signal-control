@@ -1,7 +1,10 @@
-"""Shared test data: synthetic counts, so tests run without downloading the dataset."""
+"""Shared test data: synthetic counts, so tests run without downloading the dataset.
+
+Tests read the committed examples and never write into them: every output goes to
+``tmp_path``.
+"""
 
 import importlib.util
-import shutil
 from pathlib import Path
 from types import ModuleType
 
@@ -9,8 +12,16 @@ import numpy as np
 import pandas as pd
 import pytest
 
-SCRIPTS_DIR = Path(__file__).parent.parent / "scripts"
-SCENARIOS_DIR = Path(__file__).parent.parent / "scenarios"
+REPO_DIR = Path(__file__).parent.parent
+SCRIPTS_DIR = REPO_DIR / "scripts"
+EXAMPLES_DIR = REPO_DIR / "examples"
+NETS_DIR = EXAMPLES_DIR / "nets"
+FLOWS_CONFIGS_DIR = EXAMPLES_DIR / "traffic_generator_configs" / "flows"
+SIMULATION_CONFIGS_DIR = EXAMPLES_DIR / "simulation_configs"
+GRID_FLOWS_CONFIG = FLOWS_CONFIGS_DIR / "grid-2x2.toml"
+SINGLE_FLOWS_CONFIG = FLOWS_CONFIGS_DIR / "single-intersection.toml"
+GRID_SIMULATION = SIMULATION_CONFIGS_DIR / "grid-2x2-x12" / "simulation.sumocfg"
+SINGLE_SIMULATION = SIMULATION_CONFIGS_DIR / "single-intersection-manual" / "simulation.sumocfg"
 
 
 @pytest.fixture
@@ -38,54 +49,41 @@ def load_script():
 
 
 @pytest.fixture
-def scenario_config(tmp_path, hourly_counts):
-    """Return a function that copies the config of a scenario, with synthetic data.
-
-    Every junction of the copy uses the same synthetic counts. The copy lives in
-    ``tmp_path`` and points at a copy of the network file in ``tmp_path/<name>/``, so the
-    controllers that tests make for generated runs go to ``tmp_path/<name>/controllers/``
-    and not into the repository.
-    """
+def counts_config(tmp_path, hourly_counts) -> Path:
+    """A counts config of the junctions J1 to J4, all with the same synthetic data."""
     hourly_counts.to_csv(tmp_path / "data.csv")
-
-    def copy(name: str) -> Path:
-        scenario_dir = SCENARIOS_DIR / name
-        lines = []
-        for line in (scenario_dir / "scenario.toml").read_text().splitlines():
-            if line.startswith("data = "):
-                line = 'data = "data.csv"'
-            elif line.startswith("file = "):
-                net_name = line.split('"')[1]
-                net_file = tmp_path / name / net_name
-                net_file.parent.mkdir(exist_ok=True)
-                shutil.copy(scenario_dir / net_name, net_file)
-                line = f'file = "{net_file.as_posix()}"'
-            lines.append(line)
-        path = tmp_path / f"{name}.toml"
-        path.write_text("\n".join(lines) + "\n")
-        return path
-
-    return copy
+    path = tmp_path / "counts.toml"
+    path.write_text(
+        "".join(f'[[junctions]]\nid = "J{n}"\ndata = "data.csv"\n\n' for n in range(1, 5))
+    )
+    return path
 
 
 @pytest.fixture
-def grid_config_path(scenario_config) -> Path:
-    """The config of the grid-2x2 scenario, with synthetic data for every junction."""
-    return scenario_config("grid-2x2")
+def grid_simulation(tmp_path, counts_config) -> Path:
+    """Two hours of generated traffic on the grid at eight times the synthetic counts.
 
-
-@pytest.fixture
-def scenario_copy(tmp_path):
-    """Return a function that copies the committed files of a scenario into ``tmp_path``.
-
-    Controllers that tests make for the copy go to its own ``controllers/`` directory, so
-    nothing is written into the repository.
+    Returns:
+        Its simulation config. Needs SUMO for jtrrouter.
     """
+    from trafficgen import generate_counts, generate_flows
 
-    def copy(name: str) -> Path:
-        target = tmp_path / "scenarios" / name
-        ignore = shutil.ignore_patterns("runs", "controllers")
-        shutil.copytree(SCENARIOS_DIR / name, target, ignore=ignore)
-        return target
+    counts = generate_counts(
+        counts_config, "2024-03-04T06:00", "2024-03-04T08:00", seed=3, scale=8.0
+    ).counts
+    run = generate_flows(GRID_FLOWS_CONFIG, counts, seed=3, output_dir=tmp_path / "grid-run")
+    assert run.config_file is not None
+    return run.config_file
 
-    return copy
+
+@pytest.fixture
+def day_counts(tmp_path) -> Path:
+    """A CSV file with a day of counts for the junctions J1 to J4."""
+    rng = np.random.default_rng(0)
+    index = pd.date_range("2024-03-04", periods=24, freq="h", name="datetime")
+    counts = pd.DataFrame(
+        rng.integers(0, 100, size=(24, 4)), index=index, columns=["J1", "J2", "J3", "J4"]
+    )
+    path = tmp_path / "day_counts.csv"
+    counts.to_csv(path)
+    return path

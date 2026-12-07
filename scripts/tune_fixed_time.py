@@ -1,27 +1,30 @@
-"""Tune fixed-time signal programs for a run of the traffic generator with Webster's method.
+"""Step 4 (optional): tune fixed-time signal programs for a simulation config with Webster.
 
-The programs keep the phases of the network and get new green times, one cycle length for
-all junctions and, unless switched off, offsets from the SUMO tool tlsCoordinator.py. They
-are written to controllers/<name>/ of the scenario, as programs.add.xml with tuning.json,
-and run with: uv run python scripts/simulate.py <run> --controller <name>.
+The design flows are counted from the routes of the simulation config, in its busiest hour
+or the one given. The programs keep the phases of the network and get new green times, one
+cycle length for all junctions and, unless switched off, offsets from the SUMO tool
+tlsCoordinator.py. They are saved as a controller in --output-dir: programs.add.xml and
+controller.json. They run with:
+uv run python scripts/simulate.py <simulation config> --controller <output dir>/controller.json
 The method and its limits are described in docs/sumo.md.
 """
 
 import argparse
-import json
 import math
 import os
 import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-import pandas as pd
+from signalcontrol.controllers import CONTROLLER_FILE, PROGRAMS_FILE, write_controller
+from signalcontrol.messages import short_path
+from signalcontrol.sumo import prepare_output_dir, read_simulation_config
 
-from trafficgen.scenarios import new_controller_dir
-
+SECONDS_PER_HOUR = 3600
 SATURATION_FLOW_VPH = 1580.0
 LOST_TIME_S = 3.3
 MIN_GREEN_S = 8
@@ -100,27 +103,113 @@ def read_programs(net_file: Path) -> list[Program]:
     return programs
 
 
-def design_flows(turn_flows_file: Path, hour: str | None = None) -> tuple[str, dict[str, float]]:
-    """Read the flow of every approach in the design hour of a run.
+def hourly_road_flows(route_file: Path) -> dict[int, dict[str, float]]:
+    """Count the vehicles on every road per hour of the simulation, from a route file.
+
+    A vehicle counts on every road of its route, in the hour it departs: hour 0 is seconds
+    0 to 3600. On short roads, as in the example networks, a vehicle reaches the roads of
+    its route within a minute or two, so the hour of departure is close enough. Vehicles
+    with an inline or a named route are counted one by one, and a ``flow`` with a route
+    contributes its expected number per hour (``vehsPerHour``, ``period``, ``exp(...)``,
+    ``number`` or ``probability``). Traffic shorter than an hour is scaled to vehicles per
+    hour; longer traffic is counted per whole hour.
 
     Args:
-        turn_flows_file: ``flows/turn_flows.csv`` of a run.
-        hour: Design hour, as written in the file. The hour with the most traffic if None.
+        route_file: SUMO route file.
 
     Returns:
-        The design hour, and the vehicles per hour that leave each road into a junction.
+        Vehicles per hour on each road, by hour.
 
     Raises:
-        ValueError: If the file has no such hour.
+        ValueError: If the file has trips or flows without a route, which need routing first.
     """
-    table = pd.read_csv(turn_flows_file)
+    root = ET.parse(route_file).getroot()
+    named = {
+        route.attrib["id"]: route.attrib["edges"].split()
+        for route in root.findall("route")
+        if "id" in route.attrib
+    }
+
+    def edges_of(element: ET.Element) -> list[str]:
+        inline = element.find("route")
+        if inline is not None:
+            return inline.attrib["edges"].split()
+        if element.get("route") in named:
+            return named[element.attrib["route"]]
+        raise ValueError(
+            f"{route_file.name}: {element.tag} {element.get('id')!r} has no route; only "
+            "vehicles and flows with routes can be counted"
+        )
+
+    counts: dict[int, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    last = 0.0
+    for vehicle in root.iter("vehicle"):
+        depart = float(vehicle.attrib["depart"])
+        last = max(last, depart)
+        for edge in edges_of(vehicle):
+            counts[int(depart // SECONDS_PER_HOUR)][edge] += 1.0
+    for flow in root.iter("flow"):
+        edges = edges_of(flow)
+        begin, end = float(flow.get("begin", "0")), float(flow.attrib["end"])
+        last = max(last, end)
+        per_second = _flow_rate(flow, end - begin)
+        hour = int(begin // SECONDS_PER_HOUR)
+        while hour * SECONDS_PER_HOUR < end:
+            overlap = min(end, (hour + 1) * SECONDS_PER_HOUR) - max(begin, hour * SECONDS_PER_HOUR)
+            for edge in edges:
+                counts[hour][edge] += per_second * overlap
+            hour += 1
+    for trip in root.iter("trip"):
+        raise ValueError(f"{route_file.name}: trip {trip.get('id')!r} has no route")
+
+    # Traffic shorter than an hour, such as 600 s of demo traffic, is scaled to a rate per
+    # hour. Longer traffic is counted per whole hour as it is: a vehicle that departs just
+    # after the last full hour must not become an hour of its own.
+    factor = SECONDS_PER_HOUR / max(last, 1.0) if last < SECONDS_PER_HOUR else 1.0
+    return {
+        hour: {road: n * factor for road, n in road_counts.items()}
+        for hour, road_counts in sorted(counts.items())
+    }
+
+
+def _flow_rate(flow: ET.Element, seconds: float) -> float:
+    """Expected vehicles per second of a SUMO ``flow``."""
+    if "vehsPerHour" in flow.attrib:
+        return float(flow.attrib["vehsPerHour"]) / SECONDS_PER_HOUR
+    if "period" in flow.attrib:
+        period = flow.attrib["period"]
+        if period.startswith("exp(") and period.endswith(")"):
+            return float(period[4:-1])
+        return 1.0 / float(period)
+    if "number" in flow.attrib:
+        return float(flow.attrib["number"]) / seconds if seconds > 0 else 0.0
+    if "probability" in flow.attrib:
+        return float(flow.attrib["probability"])
+    raise ValueError(f"flow {flow.get('id')!r} has no vehsPerHour, period, number or probability")
+
+
+def design_flows(route_file: Path, hour: int | None = None) -> tuple[int, dict[str, float]]:
+    """The flow of every road in the design hour of a route file.
+
+    Args:
+        route_file: SUMO route file.
+        hour: Design hour, counted from 0 at the start of the simulation. The hour with the
+            most traffic if None.
+
+    Returns:
+        The design hour, and the vehicles per hour on each road.
+
+    Raises:
+        ValueError: If the routes have no vehicles in that hour.
+    """
+    flows = hourly_road_flows(route_file)
+    if not flows:
+        raise ValueError(f"{route_file.name} has no vehicles")
     if hour is None:
-        hour = str(table.groupby("datetime")["vehicles_per_hour"].sum().idxmax())
-    table = table[table["datetime"] == hour]
-    if table.empty:
-        raise ValueError(f"{turn_flows_file} has no hour {hour!r}")
-    flows = table.groupby("from_road")["vehicles_per_hour"].sum()
-    return hour, {str(road): float(flow) for road, flow in flows.items()}
+        hour = max(flows, key=lambda h: sum(flows[h].values()))
+    if hour not in flows:
+        raise ValueError(f"{route_file.name} has no vehicles in hour {hour}; it has {list(flows)}")
+    return hour, flows[hour]
 
 
 def flow_ratios(
@@ -341,13 +430,17 @@ def coordinate(
 
 
 def main() -> None:
-    """Tune the programs for a run and write them to the controllers of its scenario."""
+    """Tune the programs for a simulation config and save them as a controller."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("run", type=Path, help="directory of a run of the traffic generator")
+    parser.add_argument("simulation_config", type=Path, help="SUMO config (.sumocfg)")
     parser.add_argument(
-        "--name", required=True, help="name of the controller, for example fixed-x12"
+        "--output-dir", type=Path, required=True, help="directory of the tuned controller"
     )
-    parser.add_argument("--hour", help="design hour as in flows/turn_flows.csv (default: busiest)")
+    parser.add_argument(
+        "--hour",
+        type=int,
+        help="design hour, counted from 0 at the start of the simulation (default: busiest)",
+    )
     parser.add_argument("--saturation-flow", type=float, default=SATURATION_FLOW_VPH)
     parser.add_argument("--lost-time", type=float, default=LOST_TIME_S)
     parser.add_argument("--min-green", type=int, default=MIN_GREEN_S)
@@ -355,63 +448,52 @@ def main() -> None:
     parser.add_argument("--no-offsets", action="store_true", help="leave all offsets at 0")
     args = parser.parse_args()
 
-    config_file = args.run / "sumo" / "run.sumocfg"
-    turn_flows_file = args.run / "flows" / "turn_flows.csv"
-    for path in (config_file, turn_flows_file):
-        if not path.is_file():
-            sys.exit(f"Not a run of the traffic generator, missing: {path}")
-    inputs = ET.parse(config_file).getroot().find("input")
-    assert inputs is not None
-    net_file, route_file = (
-        (config_file.parent / inputs.find(option).attrib["value"]).resolve()  # pyright: ignore[reportOptionalMemberAccess]
-        for option in ("net-file", "route-files")
-    )
-
     try:
-        hour, flows = design_flows(turn_flows_file, args.hour)
+        files = read_simulation_config(args.simulation_config)
+        programs = read_programs(files.net_file)
+        if not programs:
+            raise ValueError(f"{files.net_file.name} has no traffic lights to tune")
+        hour, flows = design_flows(files.route_file, args.hour)
+        directory = prepare_output_dir(args.output_dir, CONTROLLER_FILE)
     except ValueError as error:
-        sys.exit(str(error))
+        sys.exit(f"error: {error}")
+    name = directory.name
     programs = tune(
-        read_programs(net_file),
-        flows,
-        args.saturation_flow,
-        args.lost_time,
-        args.min_green,
-        args.max_cycle,
+        programs, flows, args.saturation_flow, args.lost_time, args.min_green, args.max_cycle
     )
     if not args.no_offsets:
-        programs = coordinate(programs, args.name, net_file, route_file)
+        programs = coordinate(programs, name, files.net_file, files.route_file)
 
-    try:
-        directory = new_controller_dir(net_file, args.name)
-    except ValueError as error:
-        sys.exit(str(error))
-    output = directory / "programs.add.xml"
     comment = (
         f"Fixed-time programs from scripts/tune_fixed_time.py, design hour {hour}, "
         f"saturation flow {args.saturation_flow:g} veh/h, lost time {args.lost_time:g} s per "
         f"phase, minimum green {args.min_green} s, maximum cycle {args.max_cycle} s. "
         "See docs/sumo.md."
     )
-    write_programs(output, programs, args.name, comment)
-    tuning = {
-        "method": "webster",
-        "run": args.run.resolve().as_posix(),
-        "design_hour": str(hour),
-        "cycle_s": programs[0].cycle,
-        "saturation_flow_vph": args.saturation_flow,
-        "lost_time_s": args.lost_time,
-        "min_green_s": args.min_green,
-        "max_cycle_s": args.max_cycle,
-        "offsets": not args.no_offsets,
-    }
-    (directory / "tuning.json").write_text(json.dumps(tuning, indent=2) + "\n")
+    write_programs(directory / PROGRAMS_FILE, programs, name, comment)
+    write_controller(
+        directory,
+        "program",
+        files.net_file,
+        made_by={
+            "script": "tune_fixed_time.py",
+            "simulation_config": files.config_file.as_posix(),
+            "method": "webster",
+            "design_hour": hour,
+            "cycle_s": programs[0].cycle,
+            "saturation_flow_vph": args.saturation_flow,
+            "lost_time_s": args.lost_time,
+            "min_green_s": args.min_green,
+            "max_cycle_s": args.max_cycle,
+            "offsets": not args.no_offsets,
+        },
+    )
 
     print(f"design hour {hour}, cycle {programs[0].cycle} s")
     for program in programs:
         greens = ", ".join(f"{phase.duration} s" for phase in program.phases if phase.approaches)
         print(f"  {program.junction}: green {greens}, offset {program.offset:g} s")
-    print(f"written to {directory}")
+    print(f"saved to {short_path(directory)}")
 
 
 if __name__ == "__main__":

@@ -1,8 +1,8 @@
-"""Simulate generated traffic with every kind of controller in SUMO, and replay it.
+"""Simulate generated traffic with every kind of controller in SUMO, and compare reruns.
 
-Everything runs on a copy of the grid in ``tmp_path``: the run, the tuned programs and the
-agents are made by the tests and deleted with it. Agents are trained for a few decisions
-only, enough to save, load and run them.
+Every output goes to ``tmp_path``: the generated traffic, the tuned programs and the agents
+are made by the tests. Agents are trained for a few decisions only, enough to save, load
+and run them.
 """
 
 import json
@@ -12,14 +12,17 @@ from pathlib import Path
 
 import pytest
 
-from trafficgen import generate_traffic
-from trafficgen.control import replay, simulate
-from trafficgen.rl import EnvSettings, make_env, scenario_files
-from trafficgen.rl.training import train_agent
-from trafficgen.scenarios import new_controller_dir
+from signalcontrol.rl import EnvSettings, make_env
+from signalcontrol.rl.training import train_agent
+from signalcontrol.simulation import simulate
+from signalcontrol.sumo import read_simulation_config
 
 REPO_ROOT = Path(__file__).parents[2]
-START, END = "2024-03-04T06:00", "2024-03-04T07:00"
+SINGLE = (
+    REPO_ROOT / "examples" / "simulation_configs" / "single-intersection-manual"
+    / "simulation.sumocfg"
+)  # fmt: skip
+NO_LIGHTS = REPO_ROOT / "tests" / "data" / "no-lights" / "simulation.sumocfg"
 
 
 def run_script(name: str, *arguments: str) -> subprocess.CompletedProcess[str]:
@@ -28,109 +31,108 @@ def run_script(name: str, *arguments: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(command, capture_output=True, text=True, check=False)
 
 
-@pytest.fixture
-def run_dir(tmp_path, grid_config_path) -> Path:
-    """One hour of generated traffic on a copy of the grid, with synthetic counts."""
-    return generate_traffic(grid_config_path, START, END, tmp_path / "run", seed=3).output_dir
-
-
-@pytest.fixture
-def net_file(tmp_path) -> Path:
-    """The copy of the network of the run; its controllers are in ``controllers/`` next to it."""
-    return tmp_path / "grid-2x2" / "grid.net.xml"
-
-
-def tune(run_dir: Path, name: str, *options: str) -> None:
-    result = run_script("tune_fixed_time", str(run_dir), "--name", name, *options)
+def tune(config: Path, output: Path, *options: str) -> Path:
+    """Tune fixed-time programs and return their controller.json."""
+    result = run_script("tune_fixed_time", str(config), "--output-dir", str(output), *options)
     assert result.returncode == 0, result.stderr
+    return output / "controller.json"
 
 
-def train_short_agent(net_file: Path, name: str, config: Path, delta_time: int = 5) -> None:
+def train_short_agent(config: Path, output: Path, delta_time: int = 5) -> Path:
     """Train a DQN agent on the traffic of a config for a few decisions."""
-    env = make_env(scenario_files(config), EnvSettings(num_seconds=120, delta_time=delta_time))
-    try:
-        train_agent("dqn", env, 48, new_controller_dir(net_file, name), 0, {})
-    finally:
-        env.close()
+    files = read_simulation_config(config)
+    env = make_env(files, EnvSettings(num_seconds=120, delta_time=delta_time))
+    train_agent("dqn", env, 48, output, 0, {}, simulation_configs=[files.config_file])
+    return output / "controller.json"
 
 
 @pytest.mark.parametrize("controller", ["network", "random", "tuned"])
-def test_simulation_is_stored_in_the_run_and_replays_the_same(run_dir, controller):
-    tune(run_dir, "tuned")
+def test_simulation_is_stored_and_a_rerun_is_the_same(tmp_path, grid_simulation, controller):
+    spec = tune(grid_simulation, tmp_path / "tuned") if controller == "tuned" else controller
+    output = tmp_path / "sim"
 
-    simulation = simulate(run_dir, controller, seed=3)
+    simulation = simulate(grid_simulation, spec, seed=3, output_dir=output)
 
-    sim_dir = simulation.sim_dir
-    assert sim_dir is not None
-    assert sim_dir == run_dir.resolve() / "sim" / f"{controller}-seed3"
-    assert (sim_dir / "tripinfo.xml").is_file()
-    record = json.loads((sim_dir / "simulation.json").read_text())
+    assert simulation.output_dir == output.resolve()
+    assert simulation.comparison is None
+    assert sorted(path.name for path in output.iterdir()) == ["simulation.json", "tripinfo.xml"]
+    record = json.loads((output / "simulation.json").read_text())
     assert record == simulation.record
-    assert record["run"] == "../.."
+    assert record["simulation_config"] == grid_simulation.resolve().as_posix()
     assert record["controller"]["name"] == controller
     assert record["seed"] == 3
     assert record["measures"]["vehicles"] > 0
 
-    result = replay(sim_dir)
-    assert result.changed == []
-    assert result.differences == []
+    again = simulate(grid_simulation, spec, seed=3, output_dir=output)
+    assert again.comparison is not None
+    assert not again.comparison.controller_changed
+    assert again.comparison.differences == []
 
 
-def test_replay_notices_a_changed_controller(run_dir):
-    tune(run_dir, "tuned")
-    sim_dir = simulate(run_dir, "tuned").sim_dir
-    assert sim_dir is not None
-    tune(run_dir, "tuned", "--min-green", "20")
+def test_rerun_notices_a_changed_controller(tmp_path, grid_simulation):
+    controller = tune(grid_simulation, tmp_path / "tuned")
+    simulate(grid_simulation, controller, output_dir=tmp_path / "sim")
+    tune(grid_simulation, tmp_path / "tuned", "--min-green", "20")
 
-    result = replay(sim_dir)
+    again = simulate(grid_simulation, controller, output_dir=tmp_path / "sim")
 
-    assert len(result.changed) == 1
-    assert result.changed[0].endswith("programs.add.xml")
+    assert again.comparison is not None
+    assert again.comparison.controller_changed
 
 
-def test_agent_runs_with_the_settings_it_was_trained_with(run_dir, net_file):
-    train_short_agent(net_file, "dqn-test", run_dir / "sumo" / "run.sumocfg", delta_time=10)
+def test_agent_runs_with_the_settings_it_was_trained_with(tmp_path, grid_simulation):
+    controller = train_short_agent(grid_simulation, tmp_path / "dqn-test", delta_time=10)
+    record = json.loads(controller.read_text())
+    assert record["kind"] == "agent"
+    assert record["agent"]["algorithm"] == "dqn"
+    assert record["traffic_lights"] == ["A0", "A1", "B0", "B1"]
+    assert record["made_by"]["simulation_configs"] == [grid_simulation.resolve().as_posix()]
 
-    simulation = simulate(run_dir, "dqn-test")
+    simulation = simulate(grid_simulation, controller)
 
+    assert simulation.output_dir is None
     record = simulation.record
     assert record["controller"]["kind"] == "agent"
-    assert record["env_settings"]["delta_time"] == 10
+    assert record["settings"]["delta_time"] == 10
     assert record["measures"]["decisions"] == pytest.approx(record["seconds"] / 10, abs=1)
-    assert simulation.sim_dir is not None
-    assert replay(simulation.sim_dir).differences == []
 
 
-def test_agent_for_other_traffic_lights_is_rejected(run_dir, net_file, scenario_copy):
-    single = scenario_copy("single-intersection") / "intersection.sumocfg"
-    train_short_agent(net_file, "wrong", single)
-    with pytest.raises(ValueError, match="trained for the traffic lights"):
-        simulate(run_dir, "wrong")
+def test_agent_of_another_network_is_rejected(tmp_path, grid_simulation):
+    controller = train_short_agent(SINGLE, tmp_path / "single")
+    with pytest.raises(ValueError, match="made for the network"):
+        simulate(grid_simulation, controller, output_dir=tmp_path / "sim")
+    assert not (tmp_path / "sim").exists()
 
 
-def test_scenario_demo_is_simulated_but_not_stored():
-    simulation = simulate("single-intersection", "random")
-    assert simulation.sim_dir is None
+def test_hand_written_example_is_simulated_but_not_stored():
+    simulation = simulate(SINGLE, "random")
+    assert simulation.output_dir is None
     assert simulation.record["measures"]["vehicles"] > 0
 
 
 def test_network_without_traffic_lights_runs_only_as_it_is():
-    simulation = simulate("hello-world")
-    assert simulation.record["env_settings"] is None
+    simulation = simulate(NO_LIGHTS)
+    assert simulation.record["settings"] is None
     assert simulation.record["measures"]["vehicles"] > 0
     with pytest.raises(ValueError, match="no traffic lights"):
-        simulate("hello-world", "random")
+        simulate(NO_LIGHTS, "random")
 
 
-def test_script_simulates_and_replays(run_dir):
-    result = run_script("simulate", str(run_dir), "--controller", "random")
+def test_script_simulates_and_compares_a_rerun(tmp_path, grid_simulation):
+    output = tmp_path / "sim"
+    arguments = [str(grid_simulation), "--controller", "random", "--output-dir", str(output)]
+    result = run_script("simulate", *arguments)
     assert result.returncode == 0, result.stderr
     assert "waiting time per vehicle" in result.stdout
 
-    again = run_script("simulate", "--replay", str(run_dir / "sim" / "random-seed1000"))
+    again = run_script("simulate", *arguments)
     assert again.returncode == 0, again.stderr
     assert "same as the stored simulation" in again.stdout
 
-    unknown = run_script("simulate", str(run_dir), "--controller", "nope")
+    other = run_script("simulate", *arguments, "--seed", "7")
+    assert other.returncode != 0
+    assert "other inputs (seed)" in other.stderr
+
+    unknown = run_script("simulate", str(grid_simulation), "--controller", "nope")
     assert unknown.returncode != 0
-    assert "Available: network, random" in unknown.stderr
+    assert "network, random or the path of a controller.json" in unknown.stderr

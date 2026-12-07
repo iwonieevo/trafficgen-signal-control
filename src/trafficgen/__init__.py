@@ -1,46 +1,47 @@
-"""Generate road traffic from historical junction counts and feed it into SUMO.
+"""Generate road traffic from historical junction counts, as SUMO routes.
 
-The generator is built from parts that can be used on their own or together:
+The generator is one tool of the project, independent of the signal control in
+``signalcontrol``: what it writes is a plain SUMO config with routes. It has two steps, each
+usable on its own:
 
 - ``trafficgen.counts``, junction counts: models fitted on historical data generate hourly
   vehicle counts per junction.
-- ``trafficgen.flows``, network flows: hourly junction counts are spread over the roads and
-  turns of a network, so that the traffic through every junction matches its count.
-- ``trafficgen.simulation``, SUMO input: the network flows become vehicles with routes that
-  SUMO can run.
-- ``trafficgen.pipeline``: all three in one call, ``generate_traffic``.
+- ``trafficgen.flows`` and ``trafficgen.routes``, network flows: hourly junction counts
+  from any source are spread over the roads and turns of a SUMO network and turned into
+  vehicles with routes.
+- ``trafficgen.pipeline``: each step in one call, ``generate_counts`` and
+  ``generate_flows``, with its output directory.
 
-Shared modules: ``trafficgen.config`` reads the config file, ``trafficgen.data`` the CSV
-files, and ``trafficgen.timeutils`` holds time constants. The parts are described in
-docs/traffic-generation.md.
+Shared modules: ``trafficgen.config`` reads the config files, ``trafficgen.data``
+downloads the Kaggle data and reads CSV files, and ``trafficgen.timeutils`` holds time
+constants. Described in docs/traffic-generation.md.
 """
 
 from trafficgen.counts.config import (
     CountsConfig,
-    CountSettings,
     JunctionData,
     fit_count_models,
     load_counts_config,
 )
 from trafficgen.counts.models import HourlyCountModel, MeanProfileModel, StatisticalCountModel
 from trafficgen.counts.sampling import sample_junctions
-from trafficgen.data import load_counts, load_junction_counts
-from trafficgen.flows.config import load_network_config
+from trafficgen.data import download_kaggle_data, load_counts, load_junction_counts
+from trafficgen.flows.config import FlowsConfig, load_flows_config
 from trafficgen.flows.network import FlowSettings, NetworkConfig, RoadConfig, TurnConfig
 from trafficgen.flows.result import FlowWarning, NetworkFlows
 from trafficgen.flows.solver import FlowSolver
-from trafficgen.pipeline import GeneratedTraffic, generate_traffic, traffic_from_counts
-from trafficgen.simulation.config import SumoConfig, SumoSettings, load_sumo_config
-from trafficgen.simulation.feed import SumoInput, write_sumo_input
-from trafficgen.simulation.tools import find_sumo_program
+from trafficgen.pipeline import GeneratedCounts, GeneratedFlows, generate_counts, generate_flows
+from trafficgen.routes.feed import SumoInput, write_sumo_input
+from trafficgen.routes.tools import find_sumo_program
 
 __all__ = [
-    "CountSettings",
     "CountsConfig",
     "FlowSettings",
     "FlowSolver",
     "FlowWarning",
-    "GeneratedTraffic",
+    "FlowsConfig",
+    "GeneratedCounts",
+    "GeneratedFlows",
     "HourlyCountModel",
     "JunctionData",
     "MeanProfileModel",
@@ -48,19 +49,17 @@ __all__ = [
     "NetworkFlows",
     "RoadConfig",
     "StatisticalCountModel",
-    "SumoConfig",
     "SumoInput",
-    "SumoSettings",
     "TurnConfig",
+    "download_kaggle_data",
     "find_sumo_program",
     "fit_count_models",
-    "generate_traffic",
+    "generate_counts",
+    "generate_flows",
     "load_counts",
     "load_counts_config",
+    "load_flows_config",
     "load_junction_counts",
-    "load_network_config",
-    "load_sumo_config",
     "sample_junctions",
-    "traffic_from_counts",
     "write_sumo_input",
 ]

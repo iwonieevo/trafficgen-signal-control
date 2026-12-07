@@ -1,4 +1,4 @@
-"""Time constants, hourly ranges and durations, shared by all parts of the project."""
+"""Time constants and hourly ranges, shared by the steps of the generator."""
 
 from datetime import datetime
 
@@ -8,18 +8,6 @@ HOURS_PER_WEEK = 7 * 24
 SECONDS_PER_HOUR = 3600
 
 TimeLike = str | datetime | pd.Timestamp
-
-
-def format_duration(seconds: float) -> str:
-    """Format a duration for messages: ``42 s``, ``3 min 05 s`` or ``2 h 04 min``."""
-    total = max(0, round(seconds))
-    if total < 60:
-        return f"{total} s"
-    minutes, rest = divmod(total, 60)
-    if minutes < 60:
-        return f"{minutes} min {rest:02d} s"
-    hours, minutes = divmod(minutes, 60)
-    return f"{hours} h {minutes:02d} min"
 
 
 def hourly_range(start: TimeLike, end: TimeLike) -> pd.DatetimeIndex:

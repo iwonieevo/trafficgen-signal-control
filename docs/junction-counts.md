@@ -38,55 +38,67 @@ Sources are listed in the docstrings of `trafficgen.counts.models`, and `noteboo
 
 `sample_junctions` samples several junctions together. Each junction keeps its own model, but every week of the output uses the same calendar week of the fitted noise at all junctions. Real junctions are busier or quieter together, for example on holidays, and drawing the same weeks keeps that correlation without a joint model. When a junction has no data for the drawn week, it uses a random week of its own. In the Kaggle data, J4 only covers January to June 2017, so its correlation with the others is kept only for weeks drawn from that period.
 
-One seed gives the whole table. The counts of a junction depend on which junctions are sampled together, so the script always samples every junction of the config and only then selects the requested ones.
+One seed gives the whole table. The counts of a junction depend on which junctions are sampled together, so a config with fewer junctions gives other counts for the same seed.
 
 ## Config
 
-The junction counts read `id` and `data` of `[[junctions]]` and `[counts]` of the [shared config](traffic-generation.md#config):
+The counts config is a TOML file with one `[[junctions]]` table per junction, for example `examples/traffic_generator_configs/counts/kaggle.toml`:
 
-| Key | Where | Default | Meaning |
-|---|---|---|---|
-| `id` | `[[junctions]]` | required | Unique name of the junction |
-| `data` | `[[junctions]]` | required | CSV file of historical counts, relative to the config file |
-| `scale` | `[counts]` | 1 | Multiplier of the generated volume, for example to create more congestion |
+```toml
+[[junctions]]
+id = "J1"
+data = "../../../data/processed/kaggle_junction_1.csv"
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `id` | required | Unique name of the junction, the name of its column in the output |
+| `data` | required | CSV file of historical counts, relative to the config file |
+
+Nothing else is accepted. The time range, the seed and the volume are options of each run.
 
 ## Running
 
-Download the Kaggle data once. `scripts/download_kaggle_data.py` takes no options: it downloads the dataset from Kaggle without an account, keeps it as `data/raw/kaggle_traffic.csv` and writes one file per junction, `data/processed/kaggle_junction_<n>.csv`, in the format of [Data](#data). Running it again replaces the files.
+Download the Kaggle data once. `scripts/download_kaggle_data.py` downloads the dataset from Kaggle without an account, keeps it as `raw/kaggle_traffic.csv` and writes one file per junction, `processed/kaggle_junction_<n>.csv`, in the format of [Data](#data). Running it again replaces the files.
 
 ```bash
-uv run python scripts/download_kaggle_data.py
+uv run python scripts/download_kaggle_data.py [--output-dir data]
 ```
+
+`--output-dir` is the data directory, `data/` of the repository by default, which is where the example config looks. The notebooks download the data themselves when it is missing.
 
 `scripts/generate_counts.py` samples hourly counts for the junctions of a config:
 
 ```bash
-uv run python scripts/generate_counts.py --config scenarios/grid-2x2/scenario.toml --start 2017-04-03T00:00 --end 2017-04-10T00:00 --seed 42 --output scenarios/grid-2x2/runs/week-14/counts.csv
+uv run python scripts/generate_counts.py examples/traffic_generator_configs/counts/kaggle.toml --start 2017-04-03T00:00 --end 2017-04-10T00:00 --seed 42 --output-dir outputs/counts/week-14
 ```
 
 | Option | Meaning |
 |---|---|
-| `--config` | Config file, required |
-| `--start`, `--end` | First hour and the hour after the last one. Both must be whole hours |
-| `--junction` | Junction to write, repeat for several. Default: all |
-| `--seed` | Seed for reproducible output. Without it, every run differs |
-| `--scale` | Overrides `scale` of the config |
-| `--output` | CSV file to write. Default: stdout |
+| `CONFIG` | Counts config |
+| `--start`, `--end` | First hour and the hour after the last one, both required. Both must be whole hours |
+| `--seed` | Seed, default 1. The same config, time range, seed and scale always give the same counts |
+| `--scale` | Multiplier of the volume, default 1, for example to create more congestion |
+| `--output-dir` | Directory for `counts.csv` and `counts.json`. Without it, the counts are printed as CSV and nothing is saved |
 
-The output has a `datetime` column and one column per junction, the input format of the network flows:
+`counts.csv` has a `datetime` column and one column per junction, the input format of the [network flows](network-flows.md#running). Counts from any other source in this format work as well, for example `examples/counts/manual-morning/counts.csv`, written by hand:
 
 ```text
 datetime,J1,J2,J3,J4
 2017-04-03 00:00:00,48,13,14,8
 ```
 
+`counts.json` records the run: `config` and the `data` of every junction as absolute paths, `start`, `end`, `seed` and `scale`. `examples/counts/kaggle-x12-2017-04-10-10h/` is an output of this script, without the record.
+
 From Python:
 
 ```python
-from trafficgen import fit_count_models, load_counts_config, sample_junctions
+from trafficgen import fit_count_models, generate_counts, load_counts_config, sample_junctions
 
-models = fit_count_models(load_counts_config("scenarios/grid-2x2/scenario.toml"))
-counts = sample_junctions(models, "2017-04-03", "2017-04-10", seed=42)
+config = "examples/traffic_generator_configs/counts/kaggle.toml"
+counts = generate_counts(config, "2017-04-03", "2017-04-10", seed=42).counts  # nothing written
+models = fit_count_models(load_counts_config(config))
+counts = sample_junctions(models, "2017-04-03", "2017-04-10", seed=42)  # the same table
 one_junction = models["J1"].sample("2017-04-03", "2017-04-10", seed=42)
 ```
 
@@ -97,4 +109,5 @@ one_junction = models["J1"].sample("2017-04-03", "2017-04-10", seed=42)
 | `trafficgen.counts.models` | `StatisticalCountModel`, `MeanProfileModel` and their checks of the data |
 | `trafficgen.counts.sampling` | `sample_junctions` |
 | `trafficgen.counts.config` | `load_counts_config`, `fit_count_models` |
+| `trafficgen.pipeline` | `generate_counts`: sampling with its output directory and record |
 | `trafficgen.counts.fit_quality` | Measures that compare generated and real counts, used by the fit notebook |

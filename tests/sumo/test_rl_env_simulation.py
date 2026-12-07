@@ -10,20 +10,16 @@ import numpy as np
 import pytest
 from gymnasium.utils.env_checker import check_env
 
-from trafficgen.rl import (
-    EnvSettings,
-    SignalControlEnv,
-    evaluate,
-    make_env,
-    run_episode,
-    scenario_files,
-    summarize,
-)
-from trafficgen.rl.training import load_agent, train_agent
+from signalcontrol.rl import EnvSettings, SignalControlEnv, make_env, run_episode
+from signalcontrol.rl.training import load_agent, train_agent
+from signalcontrol.sumo import SimulationFiles, read_simulation_config
 
 REPO_ROOT = Path(__file__).parents[2]
-SCENARIOS_DIR = REPO_ROOT / "scenarios"
-INTERSECTION = scenario_files(SCENARIOS_DIR / "single-intersection" / "intersection.sumocfg")
+SINGLE_CONFIG = (
+    REPO_ROOT / "examples" / "simulation_configs" / "single-intersection-manual"
+    / "simulation.sumocfg"
+)  # fmt: skip
+INTERSECTION = read_simulation_config(SINGLE_CONFIG)
 SHORT = EnvSettings(num_seconds=120)
 
 
@@ -99,7 +95,10 @@ def test_default_episode_lasts_until_the_last_departure():
 def test_episodes_draw_from_several_route_files(tmp_path):
     light = write_routes(tmp_path / "light.rou.xml", 60)
     heavy = write_routes(tmp_path / "heavy.rou.xml", 600)
-    runs = [INTERSECTION.__class__(INTERSECTION.net_file, path) for path in (light, heavy)]
+    runs = [
+        SimulationFiles(INTERSECTION.config_file, INTERSECTION.net_file, path)
+        for path in (light, heavy)
+    ]
     environment = make_env(runs, SHORT)
     try:
         drawn = set()
@@ -115,9 +114,11 @@ def test_episodes_draw_from_several_route_files(tmp_path):
 
 
 def test_network_without_traffic_light_is_rejected():
-    hello = scenario_files(SCENARIOS_DIR / "hello-world" / "hello.sumocfg")
+    plain = read_simulation_config(
+        REPO_ROOT / "tests" / "data" / "no-lights" / "simulation.sumocfg"
+    )
     with pytest.raises(ValueError, match="expected at least one traffic light, found 0"):
-        make_env(hello)
+        make_env(plain)
 
 
 def test_fixed_time_follows_the_program_of_the_network():
@@ -136,19 +137,17 @@ def test_fixed_time_follows_the_program_of_the_network():
         environment.close()
 
 
-def test_evaluate_runs_every_controller_on_the_same_episodes():
+def test_network_and_random_run_the_same_episodes():
     fixed = make_env(INTERSECTION, EnvSettings(num_seconds=120, fixed_time=True))
     random = make_env(INTERSECTION, SHORT)
     try:
-        results = evaluate({"fixed": (fixed, None), "random": (random, None)}, seeds=[0, 1])
+        results = [run_episode(env, None, seed) for env in (fixed, random) for seed in (0, 1)]
     finally:
         fixed.close()
         random.close()
-    assert list(results["controller"]) == ["fixed", "fixed", "random", "random"]
-    assert (results["decisions"] == 24).all()
+    assert [result["decisions"] for result in results] == [24] * 4
     # All vehicles that departed are counted, including those still on the way.
-    assert (results["vehicles"] >= 30).all()
-    assert summarize(results)["episodes"].tolist() == [2, 2]
+    assert all(result["vehicles"] >= 30 for result in results)
 
 
 @pytest.mark.parametrize(
@@ -158,7 +157,7 @@ def test_evaluate_runs_every_controller_on_the_same_episodes():
 def test_trained_agent_is_saved_and_loaded(
     tmp_path, algorithm, hyperparameters, caplog, capfd
 ):
-    caplog.set_level(logging.INFO, logger="trafficgen")
+    caplog.set_level(logging.INFO, logger="signalcontrol")
     environment = make_env(INTERSECTION, SHORT)
     model_file = train_agent(algorithm, environment, 48, tmp_path, 0, hyperparameters)
 
@@ -171,11 +170,13 @@ def test_trained_agent_is_saved_and_loaded(
     assert "Step #" not in printed
     assert "Retrying" not in printed
 
-    info = json.loads((tmp_path / "training.json").read_text())
-    assert info["algorithm"] == algorithm
+    record = json.loads((tmp_path / "controller.json").read_text())
+    assert record["kind"] == "agent"
+    assert record["agent"]["algorithm"] == algorithm
+    assert record["made_by"]["total_timesteps"] == 48
     assert (tmp_path / "monitor.csv").is_file()
 
-    _, policy = load_agent(model_file)
+    _, policy = load_agent(model_file, algorithm)
     environment = make_env(INTERSECTION, SHORT)
     try:
         result = run_episode(environment, policy, seed=0)
@@ -186,50 +187,53 @@ def test_trained_agent_is_saved_and_loaded(
     assert result == again
 
 
-def test_scripts_train_and_evaluate(tmp_path, scenario_copy):
-    # A copy of the scenario, so the agent is saved to its controllers and not the repository.
-    config = str(scenario_copy("single-intersection") / "intersection.sumocfg")
+def test_scripts_train_and_simulate(tmp_path):
+    output = tmp_path / "ppo-test"
     scripts = REPO_ROOT / "scripts"
     train = subprocess.run(
         [
             sys.executable,
             str(scripts / "train_agent.py"),
-            config,
+            str(SINGLE_CONFIG),
+            f"--output-dir={output}",
             "--algorithm=ppo",
             "--timesteps=24",
             "--seconds=120",
             '--hyperparameters={"n_steps": 24, "batch_size": 24}',
-            "--name=ppo-test",
         ],
         capture_output=True,
         text=True,
         check=False,
     )
     assert train.returncode == 0, train.stderr
-    assert (Path(config).parent / "controllers" / "ppo-test" / "model.zip").is_file()
+    assert sorted(path.name for path in output.iterdir()) == [
+        "controller.json",
+        "model.zip",
+        "monitor.csv",
+    ]
 
-    output = tmp_path / "results.csv"
-    evaluation = subprocess.run(
+    simulation = subprocess.run(
         [
             sys.executable,
-            str(scripts / "evaluate_agents.py"),
-            config,
-            "--controllers",
-            "network",
-            "random",
-            "ppo-test",
-            "--seeds",
-            "0",
-            "--seconds=120",
-            f"--output={output}",
+            str(scripts / "simulate.py"),
+            str(SINGLE_CONFIG),
+            f"--controller={output / 'controller.json'}",
         ],
         capture_output=True,
         text=True,
         check=False,
     )
-    assert evaluation.returncode == 0, evaluation.stderr
-    assert "ppo-test" in evaluation.stdout
-    assert output.read_text().count("\n") == 4
+    assert simulation.returncode == 0, simulation.stderr
+    assert "ppo-test" in simulation.stdout
+
+    again = subprocess.run(
+        [sys.executable, str(scripts / "train_agent.py"), str(SINGLE_CONFIG), "--algorithm=dqn"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert again.returncode != 0
+    assert "--output-dir" in again.stderr
 
 
 def test_fixed_time_runs_the_program_of_an_additional_file(tmp_path):

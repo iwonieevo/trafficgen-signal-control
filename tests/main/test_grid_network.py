@@ -12,7 +12,8 @@ from pathlib import Path
 
 import pytest
 
-SCENARIO_DIR = Path(__file__).parents[2] / "scenarios" / "grid-2x2"
+EXAMPLES_DIR = Path(__file__).parents[2] / "examples"
+GRID_FLOWS_CONFIG = EXAMPLES_DIR / "traffic_generator_configs" / "flows" / "grid-2x2.toml"
 MIN_YELLOW_S = 3.0
 
 # Signalized nodes, each with the nodes it is connected to in both directions.
@@ -35,7 +36,7 @@ EDGES = {
 @pytest.fixture(scope="module")
 def network() -> ET.Element:
     """Root of the network file of the scenario."""
-    return ET.parse(SCENARIO_DIR / "grid.net.xml").getroot()
+    return ET.parse(EXAMPLES_DIR / "nets" / "grid-2x2.net.xml").getroot()
 
 
 def test_nodes_keep_their_ids_and_types(network):
@@ -102,7 +103,7 @@ def test_green_always_ends_with_a_yellow_phase(network):
 
 
 def test_generator_config_names_every_signalized_node(network):
-    with (SCENARIO_DIR / "scenario.toml").open("rb") as file:
+    with GRID_FLOWS_CONFIG.open("rb") as file:
         config = tomllib.load(file)
     signalized = sorted(
         node.attrib["id"]

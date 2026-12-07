@@ -1,89 +1,121 @@
 # Simulation
 
-How the parts of the project lead to a simulated run with a chosen traffic light controller, what is stored where, and how to simulate and replay traffic with `scripts/simulate.py`.
+How the steps of the project lead to a simulation with a chosen traffic light controller, which examples are committed, what is stored where, and how to simulate with `scripts/simulate.py`.
 
-## The flow
+## The steps
 
-Every step reads only what earlier steps wrote, and has its own scripts and doc:
+Every step is one script with one job. It reads the files named on its command line and writes into the `--output-dir` it is given, so any step can start from files made by hand or by another tool. Only the last one is needed: the examples give a simulation config to start from.
 
-| Step | What | Done by | Writes | Doc |
+| Step | Script | Reads | Writes | Doc |
 |---|---|---|---|---|
-| 0. Data | The Kaggle dataset, one file per junction | `scripts/download_kaggle_data.py` | `data/raw/`, `data/processed/` | [junction-counts.md](junction-counts.md#running) |
-| 1. Scenario | The SUMO network, its config, a small demo demand, the traffic generator config | By hand or with SUMO tools such as `netgenerate` | `scenarios/<name>/` | [sumo.md](sumo.md) |
-| 2. Traffic | Junction counts, network flows and SUMO input: every vehicle with its departure time and route | `scripts/generate_traffic.py` | `scenarios/<name>/runs/<run>/` | [traffic-generation.md](traffic-generation.md) |
-| 3. Controllers | Tuned fixed-time programs and trained RL agents. Optional: `network` and `random` need nothing | `scripts/tune_fixed_time.py`, `scripts/train_agent.py` | `scenarios/<name>/controllers/<controller>/` | [sumo.md](sumo.md#fixed-time-baselines), [rl.md](rl.md) |
-| 4. Simulation | One run with one controller and one SUMO seed | `scripts/simulate.py` | `scenarios/<name>/runs/<run>/sim/<controller>-seed<seed>/` | this doc |
+| 1. Data (optional) | `download_kaggle_data.py` | Kaggle | `data/raw/`, `data/processed/` | [junction-counts.md](junction-counts.md#running) |
+| 2. Counts (optional) | `generate_counts.py` | Counts config, historical data | `counts.csv`, `counts.json` | [junction-counts.md](junction-counts.md#running) |
+| 3. Flows (optional) | `generate_flows.py` | Flows config, network, `counts.csv` | `simulation.sumocfg`, `routes.rou.xml`, `flows.json`, `generation/` | [network-flows.md](network-flows.md#running) |
+| 4. Controllers (optional) | `tune_fixed_time.py`, `train_agent.py` | Simulation configs | `controller.json` with `programs.add.xml`, or with `model.zip` and `monitor.csv` | [sumo.md](sumo.md#fixed-time-baselines), [rl.md](rl.md) |
+| 5. Simulation | `simulate.py` | A simulation config, a controller | `simulation.json`, `tripinfo.xml` | this doc |
 
-`simulate.py` only does step 4. It generates no traffic, tunes no programs and trains no agents: it takes traffic and a controller that already exist. The length of a simulation, the vehicles and the network all come from the traffic.
+The traffic generator, steps 1 to 3, is the package `trafficgen`; the controllers and the simulation, steps 4 and 5, are the package `signalcontrol`. The two do not import each other: they meet only in the files, a counts CSV and a SUMO config.
 
-## Demand and outcome
+The **simulation config** is what joins them: a SUMO `.sumocfg` that names one network and one route file, every vehicle with its departure time and route. `generate_flows.py` writes one, and one written by hand works just as well. It holds the demand, which is the same for every controller, so controllers are compared on the same traffic. A simulation holds the outcome of one controller on that demand.
 
-A run holds the **demand**: every vehicle with its departure time and route, in `sumo/routes.rou.xml`. It is made before a controller is chosen and is the same for every controller, so controllers are compared on the same traffic.
+## Examples
 
-A simulation holds the **outcome** of one controller on that demand: when each vehicle really entered the network, how long it waited, when it arrived, and which vehicles were still on the way at the end. It is stored inside the run, so one run can hold the simulations of many controllers side by side.
+`examples/` holds inputs for every step, so each one can be run without the steps before it. They are committed; the JSON records and the `generation/` directories of the generated ones are not, because they hold absolute paths of the machine that made them.
+
+| Path | What | Case |
+|---|---|---|
+| `nets/single-intersection.net.xml` | A four-way intersection with one traffic light, `J0` | One light, one agent |
+| `nets/grid-2x2.net.xml` | Four traffic lights, `A0`, `A1`, `B0`, `B1`, 300 m apart, see [sumo.md](sumo.md#grid-2x2) | Several lights, a shared policy |
+| `traffic_generator_configs/counts/kaggle.toml` | Counts config of the four Kaggle junctions J1 to J4 | Historical data |
+| `traffic_generator_configs/flows/grid-2x2.toml` | Flows config: J1 to J4 on the grid, 15/70/15 turn preferences | Counts that only fit with adjusted shares |
+| `traffic_generator_configs/flows/single-intersection.toml` | Flows config: J1 on the intersection, default turn preferences | One junction, counts met exactly |
+| `counts/kaggle-x12-2017-04-10-10h/counts.csv` | One hour of J1 to J4, sampled from the Kaggle models at 12 times the volume | Generated counts |
+| `counts/manual-morning/counts.csv` | Three morning hours of J1, written by hand | Counts from any other source |
+| `simulation_configs/grid-2x2-x12/` | The grid with the x12 counts above, random departures, 1154 vehicles | Generated, the main example |
+| `simulation_configs/single-intersection-uniform/` | The intersection with the hand-written counts, evenly spaced departures, 2052 vehicles | Generated from hand-written counts |
+| `simulation_configs/grid-2x2-manual/` | Ten minutes of six flows on the grid, routed by SUMO between their edges | Written by hand |
+| `simulation_configs/single-intersection-manual/` | Ten minutes of straight-through flows, 180 vehicles | Written by hand |
+
+The generated examples were made with:
+
+```bash
+uv run python scripts/generate_counts.py examples/traffic_generator_configs/counts/kaggle.toml --start 2017-04-10T10:00 --end 2017-04-10T11:00 --seed 5 --scale 12 --output-dir examples/counts/kaggle-x12-2017-04-10-10h
+uv run python scripts/generate_flows.py examples/traffic_generator_configs/flows/grid-2x2.toml --counts examples/counts/kaggle-x12-2017-04-10-10h/counts.csv --seed 5 --output-dir examples/simulation_configs/grid-2x2-x12
+uv run python scripts/generate_flows.py examples/traffic_generator_configs/flows/single-intersection.toml --counts examples/counts/manual-morning/counts.csv --seed 1 --departures uniform --output-dir examples/simulation_configs/single-intersection-uniform
+```
+
+Running them again gives the same files. `tests/sumo/test_sumo_simulation.py` runs every example simulation config in SUMO.
 
 ## What is stored where
 
-| Path | Contents | Written by | Git |
-|---|---|---|---|
-| `scenarios/<name>/*.net.xml`, `*.sumocfg`, `*.rou.xml` | Network, SUMO config, a small demo demand | By hand or SUMO tools | Committed |
-| `scenarios/<name>/scenario.toml` | Traffic generator config | By hand | Committed |
-| `data/` | Kaggle data | `download_kaggle_data.py` | Local |
-| `scenarios/<name>/runs/<run>/` | `counts.csv`, `flows/`, `sumo/`, `run.json` | `generate_traffic.py` | Local |
-| `scenarios/<name>/controllers/<controller>/` | Tuned programs: `programs.add.xml`, `tuning.json`. Agents: `model.zip`, `training.json`, `monitor.csv` | `tune_fixed_time.py`, `train_agent.py` | Local |
-| `scenarios/<name>/runs/<run>/sim/<controller>-seed<seed>/` | `tripinfo.xml`, `simulation.json` | `simulate.py` | Local |
-| `results/` | Tables of many controllers and seeds | `evaluate_agents.py` | Local |
+| Path | Contents | Git |
+|---|---|---|
+| `examples/` | The examples above | Committed |
+| `data/` | Kaggle data, written by `download_kaggle_data.py` | Ignored |
+| `outputs/` | A place for everything the scripts write: counts, flows, controllers, simulations. Any other directory works too | Ignored |
 
-The repository commits only what cannot be generated: the scenarios. Runs, controllers, data and results are ignored by git and made again with the scripts. Controllers belong to the network of their scenario, so they live next to it. Nothing that a script writes is meant to be edited by hand.
+No script has a default output directory, apart from `download_kaggle_data.py` with `data/`. Without `--output-dir`, `generate_counts.py`, `generate_flows.py` and `simulate.py` save nothing and only print what they made, which is handy for a first look; `tune_fixed_time.py` and `train_agent.py` require it. An output directory must be new, empty, or hold the output of the same step before, so a script never mixes its files with others or deletes anything it did not write.
 
-The choices of a call, such as the time range, the scale, the seeds or the controller, are command line options and not config. They are recorded where their output goes: `run.json` of a run, `tuning.json` or `training.json` of a controller, `simulation.json` of a simulation.
+Configs hold what stays the same between runs: which data, which network, which preferences. The choices of one call, such as the time range, the scale, the seeds, the departures or the controller, are command line options. Every step records its inputs and options in a JSON file next to its output, with absolute paths, so it is clear what made it: `counts.json`, `flows.json`, `controller.json`, `simulation.json`. The generated `simulation.sumocfg` names its network and routes with relative paths instead, so it keeps working when the directory is moved together with the network. Nothing that a script writes is meant to be edited by hand, apart from the conscious update of `network_sha256` described [below](#controllers).
+
+## Controllers
+
+| Controller | Runs the lights with | Made by |
+|---|---|---|
+| `network` | The signal programs stored in the `.net.xml` that the simulation config names, as `netgenerate` or `netedit` wrote them. On a network without traffic lights the vehicles simply drive | Nothing |
+| `random` | A random next green phase for every light every 5 s, with the default yellow, minimum and maximum green of [rl.md](rl.md#environment), seeded with the SUMO seed | Nothing |
+| A `controller.json` of kind `program` | `programs.add.xml` next to it: tuned fixed-time programs | `tune_fixed_time.py`, see [sumo.md](sumo.md#fixed-time-baselines) |
+| A `controller.json` of kind `agent` | `model.zip` next to it: a trained DQN or PPO agent, with the settings it was trained with | `train_agent.py`, see [rl.md](rl.md) |
+
+A made controller is a directory of its own, and the name of the directory is the name of the controller. `controller.json` declares what it is:
+
+| Field | Meaning |
+|---|---|
+| `kind` | `program` or `agent`: which file is loaded and how |
+| `network` | The network it was made for, absolute path, for the record |
+| `network_sha256` | SHA-256 of that network file. The controller only runs on a network with the same checksum |
+| `traffic_lights` | Ids of the lights it controls |
+| `agent` | Agents only: `algorithm` and `env_settings`, the time between decisions, yellow, minimum and maximum green and reward it was trained with, which it also runs with |
+| `made_by` | How it was made: the script, the simulation configs and its options. Not read when it runs |
+
+The checksum keeps programs and agents from meeting a network they were not made for: a rebuilt network with other ids or phases would otherwise fail late or, worse, run with wrong signals. If a network changed in a way that does not matter to a controller, for example a longer road, and you are sure it still fits, set `network_sha256` in its `controller.json` to the checksum in the error message. That is a conscious decision, made once, and visible in the file.
 
 ## Running simulate.py
 
-All commands run from the repository root. There are two forms:
-
 ```bash
-# Simulate traffic with a controller. A run stores the outcome, a scenario name does not.
-uv run python scripts/simulate.py <traffic> [--controller <controller>] [--seed <N>] [--gui] [--delay <ms>]
-
-# Run a stored simulation again, optionally in sumo-gui, and check that it comes out the same.
-uv run python scripts/simulate.py --replay <run dir>/sim/<controller>-seed<N> [--gui] [--delay <ms>]
+uv run python scripts/simulate.py SIMULATION_CONFIG [--controller CONTROLLER] [--seed N] [--gui] [--delay MS] [--output-dir DIR]
 ```
 
 | Option | Meaning |
 |---|---|
-| `<traffic>` | A run directory of `generate_traffic.py`, such as `scenarios/grid-2x2/runs/week-14`, or the name of a scenario, such as `grid-2x2`, for a first look at its demo demand. A run stores the simulation; a scenario name only prints the measures |
-| `--controller` | Which controller runs the traffic lights, see below. Default `network` |
-| `--seed` | SUMO seed, which also seeds `random`. Default 1000, the first default seed of `evaluate_agents.py` |
+| `SIMULATION_CONFIG` | A `.sumocfg` with one network and one route file |
+| `--controller` | `network` (default), `random`, or the path of a `controller.json`, see [Controllers](#controllers) |
+| `--seed` | SUMO seed, which also seeds `random`. Default 1000 |
 | `--gui` | Show the simulation in sumo-gui. Without it, SUMO runs headless |
 | `--delay` | With `--gui`: milliseconds per simulated second, default 50. Raise it to follow the lights, `0` runs as fast as possible |
-| `--replay` | A stored simulation to run again. Its run, controller and seed come from its `simulation.json`, so `--controller` and `--seed` are not allowed with it |
+| `--output-dir` | Directory to store the simulation in. Without it, the measures are only printed |
 
-| Controller | Runs the lights with | Made by |
-|---|---|---|
-| `network` | The programs in the network file. On a network without traffic lights, such as `hello-world`, the vehicles simply drive | Nothing |
-| `random` | A random green phase at every decision | Nothing, only the seed |
-| Tuned programs, such as `fixed-x12` | `controllers/fixed-x12/programs.add.xml` of the scenario | `tune_fixed_time.py` |
-| A trained agent, such as `dqn-x12` | `controllers/dqn-x12/model.zip` of the scenario. It chooses the next green phase of every light, with the settings it was trained with, from its `training.json`: time between decisions, green and yellow times | `train_agent.py` |
-
-An unknown name lists the controllers of the scenario. An agent has to fit the network: the traffic lights it was trained for must be those of the network, or the script stops with an error.
-
-Examples, for a run of the grid at the x12 level, once `fixed-x12` and `dqn-x12` have been made as described in [sumo.md](sumo.md#fixed-time-baselines) and [rl.md](rl.md#running):
+One call simulates one config with one controller and one seed. Everything is checked before SUMO starts: the files of the config, the controller and its file, that the controller fits the network, and the output directory.
 
 ```bash
-uv run python scripts/generate_traffic.py --config scenarios/grid-2x2/scenario.toml --start 2017-04-10T10:00 --end 2017-04-10T11:00 --seed 5 --scale 12 --run test-x12
-uv run python scripts/simulate.py scenarios/grid-2x2/runs/test-x12
-uv run python scripts/simulate.py scenarios/grid-2x2/runs/test-x12 --controller fixed-x12
-uv run python scripts/simulate.py scenarios/grid-2x2/runs/test-x12 --controller dqn-x12 --gui
-uv run python scripts/simulate.py --replay scenarios/grid-2x2/runs/test-x12/sim/fixed-x12-seed1000 --gui --delay 100
-uv run python scripts/simulate.py grid-2x2 --gui
+# A first look, nothing stored.
+uv run python scripts/simulate.py examples/simulation_configs/grid-2x2-x12/simulation.sumocfg --gui
+
+# Tuned programs, stored.
+uv run python scripts/tune_fixed_time.py examples/simulation_configs/grid-2x2-x12/simulation.sumocfg --output-dir outputs/controllers/fixed-demo
+uv run python scripts/simulate.py examples/simulation_configs/grid-2x2-x12/simulation.sumocfg --controller outputs/controllers/fixed-demo/controller.json --output-dir outputs/sim/grid-x12-fixed-demo
+
+# The same again, in sumo-gui: compared with the stored simulation.
+uv run python scripts/simulate.py examples/simulation_configs/grid-2x2-x12/simulation.sumocfg --controller outputs/controllers/fixed-demo/controller.json --output-dir outputs/sim/grid-x12-fixed-demo --gui --delay 100
 ```
 
-On a network with traffic lights, a simulation lasts until the last departure of the traffic. Vehicles still on the way then are counted with what they reached so far, as `unfinished`. Every controller runs in the RL environment of [rl.md](rl.md#environment), so the measures of `simulate.py` and `evaluate_agents.py` agree. A network without traffic lights runs in plain SUMO with the same SUMO options, until every vehicle has arrived. Simulating the same run with the same controller and seed again replaces the stored simulation.
+On a network with traffic lights, every controller runs in the RL environment of [rl.md](rl.md#environment) until the last departure of the routes. Vehicles still on the way then are counted with what they reached so far, as `unfinished`. A network without traffic lights runs in plain SUMO with the same SUMO options, until every vehicle has arrived.
+
+Comparing controllers is a loop over this: one output directory per simulation config, controller and seed, and a table made from their `simulation.json` files. See [rl.md](rl.md#evaluation).
 
 ## Output
 
-A simulation prints its measures. For a run, it also stores them in `runs/<run>/sim/<controller>-seed<seed>/`:
+A simulation prints its measures. With `--output-dir` it also stores:
 
 | File | Contents |
 |---|---|
@@ -92,58 +124,50 @@ A simulation prints its measures. For a run, it also stores them in `runs/<run>/
 
 | Field of `simulation.json` | Meaning |
 |---|---|
-| `run` | The run, relative to the simulation directory |
-| `controller` | `name`, `kind` (`network`, `random`, `program` or `agent`) and the SHA-256 `checksum` of `programs.add.xml` or `model.zip` |
+| `simulation_config`, `network`, `routes` | The simulation config and the files it names, absolute paths |
+| `controller` | `name`, `kind` (`network`, `random`, `program` or `agent`), `path` of the `controller.json`, and the SHA-256 `checksum` of `programs.add.xml` or `model.zip` |
 | `seed` | SUMO seed |
-| `seconds` | Length of the simulation: the last departure of the run. Empty on a network without traffic lights, which runs until every vehicle has arrived |
-| `env_settings` | Settings of the environment, for an agent those it was trained with. Empty on a network without traffic lights |
+| `seconds` | Length of the simulation: the last departure of the routes. Empty on a network without traffic lights, which runs until every vehicle has arrived |
+| `settings` | Settings of the environment, for an agent those it was trained with. Empty on a network without traffic lights |
 | `measures` | `vehicles`, `unfinished`, and the means per vehicle `waiting_time_s`, `time_loss_s`, `travel_time_s` and `depart_delay_s`, as described in [rl.md](rl.md#evaluation). With traffic lights also the number of `decisions` and the total `reward` of all lights |
 
 Vehicles that could not enter the network before the end are not in `tripinfo.xml`. When a controller lets queues grow out of the network, compare `vehicles` too.
 
-## Replay
+## Running it again
 
-A simulation is deterministic for its traffic, controller and seed: the vehicles and their routes are fixed in the run, SUMO is seeded, an agent always picks its most likely action, and `random` is seeded with the SUMO seed. So a replay simply runs the simulation again, typically with `--gui` to watch a run that was simulated headless.
+A simulation is deterministic for its inputs: the routes are fixed, SUMO is seeded, an agent always picks its most likely action, and `random` is seeded with the SUMO seed. So running the same command again, for example with `--gui` to watch a simulation that ran headless, gives the same measures.
 
-A replay writes nothing. It finds the controller by its name again, compares its measures with the stored ones and prints `same as the stored simulation`, or the measures that differ and exits with an error. If `programs.add.xml` or `model.zip` changed since the simulation, for example because the agent was trained again, it says so first. A replay needs the run and the controller to still be there.
+When `--output-dir` already holds a simulation, the new one must have the same simulation config, seed and controller (name, kind and path), or the script stops before SUMO starts. It then compares the measures with the stored ones and prints `same as the stored simulation`, or every measure that differs. If `programs.add.xml` or `model.zip` changed since, for example because the agent was trained again, it says so first; otherwise different measures end with an error. The new simulation then replaces the stored one.
 
 ## sumo-gui
 
 `uv sync` installs sumo-gui together with SUMO, so `--gui` needs nothing else on Linux with a desktop session and on Windows. On macOS, the SUMO documentation lists [XQuartz](https://sumo.dlr.de/docs/Installing/index.html) as a requirement for sumo-gui, and Intel Macs need a separate SUMO installation (see the [README](../README.md#setup)).
 
-The window opens, the simulation starts at once and the window closes at the end. The GUI does not change the outcome: a replay in sumo-gui gives the same measures as the simulation without it. The GUI cannot be tested in CI, so the tests run SUMO headless; check the GUI by hand after changes to it.
+The window opens, the simulation starts at once and the window closes at the end. The GUI does not change the outcome. The Delay field of the window is safe to change; its Scale Traffic field is not the `--scale` of `generate_counts.py`, and changing it makes the simulation incomparable with others. The GUI cannot be tested in CI, so the tests run SUMO headless; check the GUI by hand after changes to it.
 
 ## From code
 
 ```python
-from pathlib import Path
+from signalcontrol.simulation import simulate
 
-from trafficgen.control import replay, simulate
-
-simulation = simulate(Path("scenarios/grid-2x2/runs/test-x12"), "fixed-x12", seed=1000)
+simulation = simulate(
+    "examples/simulation_configs/grid-2x2-x12/simulation.sumocfg",
+    "outputs/controllers/fixed-demo/controller.json",
+    seed=1000,
+    output_dir="outputs/sim/grid-x12-fixed-demo",
+)
 print(simulation.record["measures"]["waiting_time_s"])
-
-result = replay(simulation.sim_dir)
-assert not result.differences
+print(simulation.comparison)  # None, or the comparison with the simulation stored before
 ```
 
-`trafficgen.scenarios` finds the config of a scenario and the directory of its controllers.
-
-The scripts print what they do, such as the controller, the progress of training and of every episode, with Python's `logging`, at level INFO of the logger `trafficgen`. From code nothing is shown by default; `logging.basicConfig(level=logging.INFO, format="%(message)s")` shows the same messages. What SUMO and TraCI print while starting is hidden; errors of SUMO still appear.
-
-## Related scripts
-
-| Script | Use it for |
-|---|---|
-| `scripts/simulate.py` | One run or scenario with one controller and seed, stored and replayable for a run, headless or in sumo-gui |
-| `scripts/evaluate_agents.py` | Experiments: many controllers on many runs and seeds, one table, nothing stored in the runs. See [rl.md](rl.md#scripts) |
-| `scripts/tune_fixed_time.py`, `scripts/train_agent.py` | Making controllers. See [sumo.md](sumo.md#scripts) and [rl.md](rl.md#scripts) |
+The scripts print what they do, such as the controller and the progress of training and of every episode, with Python's `logging`, at level INFO of the loggers `trafficgen` and `signalcontrol`. From code nothing is shown by default; `logging.basicConfig(level=logging.INFO, format="%(message)s")` shows the same messages. What SUMO and TraCI print while starting is hidden; errors of SUMO still appear.
 
 ## Code
 
 | Path | Contents |
 |---|---|
-| `src/trafficgen/control.py` | Choosing a controller, simulating traffic, replaying a simulation |
-| `src/trafficgen/scenarios.py` | The config of a scenario and the directory of its controllers |
+| `src/signalcontrol/simulation.py` | Simulating a config with a controller, storing and comparing simulations |
+| `src/signalcontrol/controllers.py` | `network`, `random` and `controller.json`: loading, checking against the network, writing |
+| `src/signalcontrol/sumo.py` | Reading simulation configs, traffic lights, checksums, output directories, finding SUMO |
 | `scripts/simulate.py` | The command line |
-| `tests/main/test_control.py`, `tests/main/test_scenarios.py`, `tests/sumo/test_simulate.py` | Tests without and with SUMO: every kind of controller, stored output, replays |
+| `tests/main/test_controller_checks.py`, `tests/sumo/test_simulate.py` | Tests without and with SUMO: every kind of controller, checks before SUMO starts, stored output, reruns |

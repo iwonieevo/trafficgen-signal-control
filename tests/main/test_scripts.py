@@ -1,29 +1,46 @@
-"""Tests of the command line scripts, without network access."""
+"""Tests of the scripts of the generator that need no SUMO and no network access."""
 
+import io
+import json
 import subprocess
 import sys
+import urllib.request
+import zipfile
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 import pytest
 
-from trafficgen import load_counts, load_junction_counts
+from trafficgen import download_kaggle_data, load_counts, load_junction_counts
+
+KAGGLE_CSV = (
+    "DateTime,Junction,Vehicles,ID\n"
+    "2024-01-01 00:00:00,1,5,101\n"
+    "2024-01-01 00:00:00,2,7,102\n"
+    "2024-01-01 01:00:00,1,6,103\n"
+)
 
 
-def test_split_junctions_writes_one_file_per_junction(tmp_path, monkeypatch, load_script):
-    script = load_script("download_kaggle_data")
-    monkeypatch.setattr(script, "PROCESSED_DIR", tmp_path / "processed")
-    source = tmp_path / "kaggle_traffic.csv"
-    source.write_text(
-        "DateTime,Junction,Vehicles,ID\n"
-        "2024-01-01 00:00:00,1,5,101\n"
-        "2024-01-01 00:00:00,2,7,102\n"
-        "2024-01-01 01:00:00,1,6,103\n"
-    )
+@pytest.fixture
+def fake_kaggle(monkeypatch):
+    """Answer the download with a small archive, and count the downloads."""
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as zip_file:
+        zip_file.writestr("traffic.csv", KAGGLE_CSV)
+    calls = []
 
-    script.split_junctions(source)
+    def urlopen(request, timeout):
+        calls.append(request)
+        return io.BytesIO(archive.getvalue())
 
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    return calls
+
+
+def test_download_writes_one_file_per_junction(tmp_path, fake_kaggle):
+    download_kaggle_data(tmp_path)
+
+    assert (tmp_path / "raw" / "kaggle_traffic.csv").read_text() == KAGGLE_CSV
     assert sorted(path.name for path in (tmp_path / "processed").iterdir()) == [
         "kaggle_junction_1.csv",
         "kaggle_junction_2.csv",
@@ -33,10 +50,20 @@ def test_split_junctions_writes_one_file_per_junction(tmp_path, monkeypatch, loa
     assert load_counts(junction_1).to_list() == [5, 6]
 
 
-@pytest.fixture
-def config_path(grid_config_path):
-    """The grid config, with every junction using the same synthetic data."""
-    return grid_config_path
+def test_download_can_keep_existing_files(tmp_path, fake_kaggle):
+    download_kaggle_data(tmp_path, overwrite=False)
+    assert len(fake_kaggle) == 1
+    for name in ("kaggle_junction_3.csv", "kaggle_junction_4.csv"):
+        (tmp_path / "processed" / name).write_text("datetime,vehicles\n")
+    download_kaggle_data(tmp_path, overwrite=False)
+    assert len(fake_kaggle) == 1
+    download_kaggle_data(tmp_path)
+    assert len(fake_kaggle) == 2
+
+
+def test_download_script_takes_the_output_dir(tmp_path, monkeypatch, load_script, fake_kaggle):
+    run_script(monkeypatch, load_script, "download_kaggle_data", "--output-dir", str(tmp_path))
+    assert (tmp_path / "processed" / "kaggle_junction_2.csv").is_file()
 
 
 def run_script(monkeypatch, load_script, name, *arguments):
@@ -45,14 +72,13 @@ def run_script(monkeypatch, load_script, name, *arguments):
     load_script(name).main()
 
 
-def generate_counts(monkeypatch, load_script, config_path, *arguments):
+def generate_counts(monkeypatch, load_script, config, *arguments):
     """Run scripts/generate_counts.py for three hours with the given arguments."""
     run_script(
         monkeypatch,
         load_script,
         "generate_counts",
-        "--config",
-        str(config_path),
+        str(config),
         "--start",
         "2024-03-04T00:00",
         "--end",
@@ -61,54 +87,57 @@ def generate_counts(monkeypatch, load_script, config_path, *arguments):
     )
 
 
-def test_generate_counts_writes_every_junction_to_a_new_directory(
-    tmp_path, monkeypatch, load_script, config_path
+def test_generate_counts_writes_counts_and_record_to_a_new_directory(
+    tmp_path, monkeypatch, load_script, counts_config
 ):
-    output = tmp_path / "new" / "directory" / "counts.csv"
-    generate_counts(monkeypatch, load_script, config_path, "--seed", "1", "--output", str(output))
+    output = tmp_path / "new" / "directory"
+    generate_counts(
+        monkeypatch, load_script, counts_config, "--seed", "3", "--scale", "2", "--output-dir",
+        str(output),
+    )  # fmt: skip
 
-    counts = load_junction_counts(output)
+    assert sorted(path.name for path in output.iterdir()) == ["counts.csv", "counts.json"]
+    counts = load_junction_counts(output / "counts.csv")
     assert list(counts.columns) == ["J1", "J2", "J3", "J4"]
     assert len(counts) == 3
+    record = json.loads((output / "counts.json").read_text())
+    assert record["config"] == counts_config.resolve().as_posix()
+    assert Path(record["data"]["J1"]).is_absolute()
+    assert (record["start"], record["end"]) == ("2024-03-04 00:00:00", "2024-03-04 03:00:00")
+    assert (record["seed"], record["scale"]) == (3, 2.0)
 
 
-def test_generate_counts_prints_to_stdout_by_default(monkeypatch, load_script, config_path, capsys):
-    generate_counts(monkeypatch, load_script, config_path, "--junction", "J2", "--seed", "1")
+def test_generate_counts_has_defaults_and_is_reproducible(
+    tmp_path, monkeypatch, load_script, counts_config
+):
+    generate_counts(monkeypatch, load_script, counts_config, "--output-dir", str(tmp_path / "a"))
+    generate_counts(
+        monkeypatch, load_script, counts_config, "--seed", "1", "--output-dir", str(tmp_path / "b")
+    )
+    record = json.loads((tmp_path / "a" / "counts.json").read_text())
+    assert (record["seed"], record["scale"]) == (1, 1.0)
+    first, second = (tmp_path / name / "counts.csv" for name in ("a", "b"))
+    assert first.read_text() == second.read_text()
+
+
+def test_generate_counts_prints_without_an_output_dir(
+    tmp_path, monkeypatch, load_script, counts_config, capsys
+):
+    generate_counts(monkeypatch, load_script, counts_config)
 
     lines = capsys.readouterr().out.splitlines()
-    assert lines[0] == "datetime,J2"
+    assert lines[0] == "datetime,J1,J2,J3,J4"
     assert pd.Timestamp(lines[1].split(",")[0]) == pd.Timestamp("2024-03-04 00:00")
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["counts.toml", "data.csv"]
 
 
-def test_selected_junctions_match_the_full_output(tmp_path, monkeypatch, load_script, config_path):
-    generate_counts(
-        monkeypatch, load_script, config_path, "--seed", "4", "--output", str(tmp_path / "all.csv")
-    )
-    generate_counts(
-        monkeypatch,
-        load_script,
-        config_path,
-        "--seed",
-        "4",
-        "--junction",
-        "J3",
-        "--output",
-        str(tmp_path / "j3.csv"),
-    )
-    pd.testing.assert_frame_equal(
-        load_junction_counts(tmp_path / "j3.csv"),
-        load_junction_counts(tmp_path / "all.csv")[["J3"]],
-    )
-
-
-def test_generate_counts_stdout_has_clean_line_endings_when_redirected(config_path):
+def test_generate_counts_stdout_has_clean_line_endings_when_redirected(counts_config):
     script = Path(__file__).parents[2] / "scripts" / "generate_counts.py"
     result = subprocess.run(
         [
             sys.executable,
             str(script),
-            "--config",
-            str(config_path),
+            str(counts_config),
             "--start",
             "2024-03-04T00:00",
             "--end",
@@ -121,105 +150,35 @@ def test_generate_counts_stdout_has_clean_line_endings_when_redirected(config_pa
     assert len(result.stdout.splitlines()) == 4
 
 
-def test_generate_counts_rejects_an_unknown_junction(monkeypatch, load_script, config_path):
-    with pytest.raises(SystemExit, match="Unknown junction 'X'. Available: J1, J2, J3, J4"):
-        generate_counts(monkeypatch, load_script, config_path, "--junction", "X")
-
-
-@pytest.fixture
-def counts_path(tmp_path):
-    """Write a day of counts for the four junctions of the grid."""
-    rng = np.random.default_rng(0)
-    index = pd.date_range("2024-03-04", periods=24, freq="h", name="datetime")
-    counts = pd.DataFrame(
-        rng.integers(0, 100, size=(24, 4)), index=index, columns=["J1", "J2", "J3", "J4"]
-    )
-    path = tmp_path / "counts.csv"
-    counts.to_csv(path)
-    return path
-
-
-def generate_flows(monkeypatch, load_script, config_path, counts_path, output_dir):
-    """Run scripts/generate_flows.py."""
-    run_script(
-        monkeypatch,
-        load_script,
-        "generate_flows",
-        "--config",
-        str(config_path),
-        "--counts",
-        str(counts_path),
-        "--output-dir",
-        str(output_dir),
-    )
-
-
-def test_generate_flows_writes_every_output_table(
-    tmp_path, monkeypatch, load_script, config_path, counts_path, capsys
-):
-    output_dir = tmp_path / "new" / "output"
-    generate_flows(monkeypatch, load_script, config_path, counts_path, output_dir)
-
-    assert sorted(path.name for path in output_dir.iterdir()) == [
-        "entry_flows.csv",
-        "junction_balance.csv",
-        "road_flows.csv",
-        "roads.csv",
-        "turn_flows.csv",
-    ]
-    balance = pd.read_csv(output_dir / "junction_balance.csv")
-    assert balance["datetime"].nunique() == 24
-    assert balance["difference"].abs().max() < 1e-6
-    assert "wrote" in capsys.readouterr().out
-
-
-def test_generate_flows_is_deterministic(
-    tmp_path, monkeypatch, load_script, config_path, counts_path
-):
-    for run in ("first", "second"):
-        generate_flows(monkeypatch, load_script, config_path, counts_path, tmp_path / run)
-    first = (tmp_path / "first" / "turn_flows.csv").read_text()
-    assert first == (tmp_path / "second" / "turn_flows.csv").read_text()
-
-
-def test_generate_flows_rejects_counts_without_a_junction(
-    tmp_path, monkeypatch, load_script, config_path, counts_path
-):
-    counts = pd.read_csv(counts_path).drop(columns="J4")
-    counts.to_csv(counts_path, index=False)
-    with pytest.raises(SystemExit, match=r"no column for junctions \['J4'\]"):
-        generate_flows(monkeypatch, load_script, config_path, counts_path, tmp_path / "out")
-
-
-def test_generate_flows_rejects_an_invalid_config(
-    tmp_path, monkeypatch, load_script, config_path, counts_path
-):
-    config_path.write_text(config_path.read_text().replace("straight = 0.7", "straight = -1", 1))
-    with pytest.raises(SystemExit, match="turn preference of 'straight' is negative"):
-        generate_flows(monkeypatch, load_script, config_path, counts_path, tmp_path / "out")
-
-
-@pytest.mark.parametrize("name", ["generate_counts", "generate_flows"])
-def test_scripts_require_a_config(monkeypatch, load_script, capsys, name):
-    with pytest.raises(SystemExit):
-        run_script(monkeypatch, load_script, name, "--start", "2024-03-04T00:00")
-    assert "the following arguments are required: --config" in capsys.readouterr().err
-
-
 @pytest.mark.parametrize(
     ("arguments", "message"),
     [
-        (["--start", "2024-03-04"], "give --start and --end, or --counts"),
-        (["--counts", "c.csv", "--start", "2024-03-04"], "cannot be combined"),
+        (["--scale", "0"], "scale must be positive"),
+        (["--output-dir", "."], "is not empty and holds no counts.json"),
     ],
 )
-def test_generate_traffic_needs_a_time_range_or_counts(arguments, message, config_path):
-    script = Path(__file__).parents[2] / "scripts" / "generate_traffic.py"
-    result = subprocess.run(
-        [sys.executable, str(script), "--config", str(config_path), *arguments],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 2
-    assert message in result.stderr
+def test_generate_counts_rejects_invalid_options(
+    monkeypatch, load_script, counts_config, arguments, message
+):
+    with pytest.raises(SystemExit, match=message):
+        generate_counts(monkeypatch, load_script, counts_config, *arguments)
+
+
+def test_generate_counts_reports_missing_data(tmp_path, monkeypatch, load_script):
+    config = tmp_path / "counts.toml"
+    config.write_text('[[junctions]]\nid = "J1"\ndata = "missing.csv"\n')
+    with pytest.raises(SystemExit, match="data of junction J1 not found"):
+        generate_counts(monkeypatch, load_script, config)
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "missing"),
+    [
+        ("generate_counts", ["--start", "2024-03-04"], "config, --end"),
+        ("generate_flows", ["--seed", "1"], "config, --counts"),
+    ],
+)
+def test_scripts_require_their_inputs(monkeypatch, load_script, capsys, name, arguments, missing):
+    with pytest.raises(SystemExit):
+        run_script(monkeypatch, load_script, name, *arguments)
+    assert f"the following arguments are required: {missing}" in capsys.readouterr().err

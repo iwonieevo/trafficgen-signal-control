@@ -1,57 +1,29 @@
-"""Download the Kaggle Traffic Prediction Dataset and split it into one file per junction."""
+"""Step 1 (optional): download the Kaggle Traffic Prediction Dataset.
 
-import io
-import urllib.request
-import zipfile
+Writes raw/kaggle_traffic.csv and one file per junction, processed/kaggle_junction_<N>.csv,
+with the columns datetime and vehicles: the historical data that counts configs name. Any
+other data in this format works too. Described in docs/junction-counts.md.
+"""
+
+import argparse
 from pathlib import Path
 
-import pandas as pd
-
-DATASET_URL = (
-    "https://www.kaggle.com/api/v1/datasets/download/fedesoriano/traffic-prediction-dataset"
-)
-ARCHIVE_FILE = "traffic.csv"
-RAW_FILE = "kaggle_traffic.csv"
-DATA_DIR = Path(__file__).resolve().parent.parent / "data"
-RAW_DIR = DATA_DIR / "raw"
-PROCESSED_DIR = DATA_DIR / "processed"
-
-
-def download_dataset() -> Path:
-    """Download the dataset archive and extract the CSV file.
-
-    Returns:
-        Path of the extracted file.
-    """
-    request = urllib.request.Request(DATASET_URL, headers={"User-Agent": "trafficgen"})
-    with urllib.request.urlopen(request, timeout=60) as response:
-        archive = response.read()
-
-    RAW_DIR.mkdir(parents=True, exist_ok=True)
-    target = RAW_DIR / RAW_FILE
-    with zipfile.ZipFile(io.BytesIO(archive)) as zip_file:
-        target.write_bytes(zip_file.read(ARCHIVE_FILE))
-    return target
-
-
-def split_junctions(source: Path) -> None:
-    """Write one CSV file per junction, with the columns ``datetime`` and ``vehicles``.
-
-    Args:
-        source: CSV file of the Kaggle dataset.
-    """
-    frame = pd.read_csv(source)
-    PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
-    for junction, rows in frame.groupby("Junction"):
-        target = PROCESSED_DIR / f"kaggle_junction_{junction}.csv"
-        renamed = rows.rename(columns={"DateTime": "datetime", "Vehicles": "vehicles"})
-        renamed[["datetime", "vehicles"]].to_csv(target, index=False)
-        print(f"Saved {target}")
+from trafficgen.data import DEFAULT_DATA_DIR, download_kaggle_data
+from trafficgen.paths import short_path
 
 
 def main() -> None:
     """Download the dataset and split it into junctions."""
-    split_junctions(download_dataset())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=DEFAULT_DATA_DIR,
+        help=f"data directory (default: {short_path(DEFAULT_DATA_DIR)})",
+    )
+    args = parser.parse_args()
+    for path in download_kaggle_data(args.output_dir):
+        print(f"wrote {short_path(path)}")
 
 
 if __name__ == "__main__":

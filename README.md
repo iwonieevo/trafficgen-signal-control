@@ -94,6 +94,7 @@ Notebooks, opened with `uv run jupyter lab`. Each has its settings in its first 
 - `notebooks/junction_counts_fit.ipynb`: how well the junction counts models fit the data.
 - `notebooks/network_flows.ipynb`: what the network flows do with a week of counts.
 - `notebooks/traffic_generation.ipynb`: the whole traffic generator for one day, run in SUMO and compared with the requested counts.
+- `notebooks/grid_experiments.ipynb`: the experiments for the report: DQN and PPO agents against tuned fixed-time programs and random control on the 2x2 grid, in three test scenarios. A first run takes about three hours, see the notebook.
 
 ## Development
 
@@ -133,7 +134,7 @@ The project is pinned to Python 3.14, the only version used in development and C
 | `src/signalcontrol/` | Signal control: simulation configs and SUMO in `sumo.py`, controllers in `controllers.py`, simulating in `simulation.py`, reinforcement learning in `rl/`. It does not import `trafficgen`, and `trafficgen` does not import it |
 | `examples/` | Inputs for every step: networks, generator configs, counts and simulation configs |
 | `scripts/` | One script per step: downloading data, generating counts and flows, tuning programs, training agents, simulating, replaying |
-| `notebooks/` | Data analysis, model fit, network flows and the whole generator |
+| `notebooks/` | Data analysis, model fit, network flows, the whole generator and the experiments |
 | `tests/` | Automated tests, grouped by what they need, and small test inputs in `tests/data/` |
 | `docs/` | Documentation of the project parts |
 | `data/`, `outputs/` | Downloaded data and everything the scripts write, ignored by git |

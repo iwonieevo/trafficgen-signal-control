@@ -11,11 +11,14 @@ With an output directory the simulation is stored there::
     simulation.json    every input (absolute paths), the settings and the measures
     tripinfo.xml       the trip of every vehicle as SUMO wrote it
 
+An output directory that already holds a simulation of the same inputs gets the new one
+instead; a simulation of other inputs is never overwritten.
+
 A simulation is deterministic for its inputs: the routes are fixed, SUMO is seeded, an agent
-always picks its most likely action and ``random`` is seeded with the SUMO seed. So when the
-output directory already holds a simulation of the same inputs, the new one is compared with
-it, which shows whether it came out the same or what changed, and then replaces it. A
-directory with a simulation of other inputs is never overwritten.
+always picks its most likely action and ``random`` is seeded with the SUMO seed. ``replay``
+runs a stored simulation again exactly as it was, stores nothing, and compares the measures.
+``simulation.json`` holds the SHA-256 of the network, the routes and the controller file, so
+a replay that comes out different also says which of them changed since.
 
 On a network with traffic lights every controller runs in the signal control environment of
 ``signalcontrol.rl`` until the last departure; vehicles still on the way then are counted as
@@ -45,6 +48,7 @@ from signalcontrol.rl.env import EnvSettings, make_env
 from signalcontrol.rl.evaluation import Policy, read_tripinfo, run_episode
 from signalcontrol.sumo import (
     SimulationFiles,
+    checksum,
     find_sumo_program,
     last_departure,
     read_record,
@@ -60,7 +64,7 @@ DEFAULT_GUI_DELAY_MS = 50
 SIMULATION_FILE = "simulation.json"
 TRIPINFO_FILE = "tripinfo.xml"
 
-# Inputs that must match for a stored simulation to be compared and replaced.
+# Inputs that must match for a stored simulation to be replaced.
 SAME_INPUTS = ("simulation_config", "seed")
 SAME_CONTROLLER = ("name", "kind", "path")
 
@@ -76,31 +80,39 @@ PLAIN_SUMO_OPTIONS = (
 
 
 @dataclass(frozen=True)
-class Comparison:
-    """How a simulation compares with the one stored before it.
-
-    Attributes:
-        controller_changed: ``programs.add.xml`` or ``model.zip`` changed since.
-        differences: Measures that came out different.
-    """
-
-    controller_changed: bool
-    differences: list[str]
-
-
-@dataclass(frozen=True)
 class Simulation:
     """A simulation.
 
     Attributes:
         record: Its inputs, settings and measures, as in ``simulation.json``.
         output_dir: Where it is stored, or None.
-        comparison: The comparison with the simulation stored there before, or None.
     """
 
     record: dict[str, Any]
     output_dir: Path | None
-    comparison: Comparison | None
+
+
+@dataclass(frozen=True)
+class Replay:
+    """A stored simulation run again, and how it compares with the stored one.
+
+    Attributes:
+        stored: The stored ``simulation.json``.
+        record: The record of the replay, stored nowhere.
+        changed: Inputs that changed since: ``network``, ``routes``, ``controller`` (its
+            programs or model file) or ``settings``.
+        differences: Measures that came out different, as ``key: stored x, now y``.
+    """
+
+    stored: dict[str, Any]
+    record: dict[str, Any]
+    changed: list[str]
+    differences: list[str]
+
+    @property
+    def same(self) -> bool:
+        """Whether every measure came out as stored."""
+        return not self.differences
 
 
 def simulate(
@@ -135,7 +147,9 @@ def simulate(
     inputs: dict[str, Any] = {
         "simulation_config": files.config_file.as_posix(),
         "network": files.net_file.as_posix(),
+        "network_sha256": checksum(files.net_file),
         "routes": files.route_file.as_posix(),
+        "routes_sha256": checksum(files.route_file),
         "controller": {
             "name": resolved.name,
             "kind": resolved.kind,
@@ -145,7 +159,7 @@ def simulate(
         "seed": seed,
     }
     directory = None if output_dir is None else Path(output_dir).resolve()
-    stored = _stored_simulation(directory, inputs)
+    _check_output_dir(directory, inputs)
 
     with tempfile.TemporaryDirectory() as temporary:
         tripinfo = Path(temporary) / TRIPINFO_FILE
@@ -155,19 +169,61 @@ def simulate(
             directory.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(tripinfo, directory / TRIPINFO_FILE)
             write_record(directory / SIMULATION_FILE, record)
-    comparison = None if stored is None else _compare(stored, record)
-    return Simulation(record, directory, comparison)
+    return Simulation(record, directory)
 
 
-def _stored_simulation(directory: Path | None, inputs: dict[str, Any]) -> dict[str, Any] | None:
-    """Check the output directory and return the simulation stored there, if any.
+def replay(
+    simulation_dir: str | Path, gui: bool = False, delay_ms: int = DEFAULT_GUI_DELAY_MS
+) -> Replay:
+    """Run a stored simulation again exactly as it was, and compare its measures.
+
+    The simulation config, the controller and the seed come from its ``simulation.json``.
+    Nothing is written.
+
+    Args:
+        simulation_dir: Directory of a stored simulation, with ``simulation.json``.
+        gui: Show the replay in sumo-gui. The GUI does not change the outcome.
+        delay_ms: Milliseconds per simulated second in sumo-gui.
+
+    Returns:
+        The replay and its comparison with the stored simulation.
+
+    Raises:
+        ValueError: If the directory holds no simulation, or its simulation config or
+            controller can no longer be found or no longer fit. Nothing is run then.
+    """
+    directory = Path(simulation_dir).resolve()
+    record_file = directory / SIMULATION_FILE
+    if not record_file.is_file():
+        raise ValueError(f"no stored simulation in {directory}: {SIMULATION_FILE} is missing")
+    stored = read_record(record_file)
+    stored_controller = stored.get("controller", {})
+    controller = stored_controller.get("path") or stored_controller.get("name")
+    if not stored.get("simulation_config") or not controller or "seed" not in stored:
+        raise ValueError(f"{record_file} does not name a simulation config, controller and seed")
+    record = simulate(stored["simulation_config"], controller, stored["seed"], gui, delay_ms).record
+
+    changed = [
+        name
+        for name, key in (("network", "network_sha256"), ("routes", "routes_sha256"))
+        if key in stored and stored[key] != record[key]
+    ]
+    if stored_controller.get("checksum") != record["controller"]["checksum"]:
+        changed.append("controller")
+    if stored.get("settings") != record["settings"]:
+        changed.append("settings")
+    return Replay(stored, record, changed, _differences(stored, record))
+
+
+def _check_output_dir(directory: Path | None, inputs: dict[str, Any]) -> None:
+    """Check that the output directory is new, empty or holds a simulation of the same inputs.
 
     Raises:
         ValueError: If the directory is a file, holds other files, or holds a simulation
             of other inputs.
     """
     if directory is None or not directory.exists():
-        return None
+        return
     if not directory.is_dir():
         raise ValueError(f"output directory is a file: {directory}")
     record_file = directory / SIMULATION_FILE
@@ -177,7 +233,7 @@ def _stored_simulation(directory: Path | None, inputs: dict[str, Any]) -> dict[s
                 f"output directory {directory} is not empty and holds no {SIMULATION_FILE}: "
                 "choose a new or empty directory"
             )
-        return None
+        return
     stored = read_record(record_file)
     different = [key for key in SAME_INPUTS if stored.get(key) != inputs[key]]
     stored_controller = stored.get("controller", {})
@@ -191,12 +247,10 @@ def _stored_simulation(directory: Path | None, inputs: dict[str, Any]) -> dict[s
             f"{directory} holds a simulation of other inputs ({', '.join(different)}): "
             "choose another output directory"
         )
-    return stored
 
 
-def _compare(stored: dict[str, Any], record: dict[str, Any]) -> Comparison:
-    """Compare the measures of a simulation with those stored for the same inputs."""
-    changed = stored["controller"].get("checksum") != record["controller"]["checksum"]
+def _differences(stored: dict[str, Any], record: dict[str, Any]) -> list[str]:
+    """The measures of a simulation that differ from those stored for it."""
     differences = []
     for key, expected in stored.get("measures", {}).items():
         value = record["measures"].get(key)
@@ -206,7 +260,7 @@ def _compare(stored: dict[str, Any], record: dict[str, Any]) -> Comparison:
             same = math.isclose(value, expected, rel_tol=1e-9, abs_tol=1e-9)
         if not same:
             differences.append(f"{key}: stored {expected}, now {value}")
-    return Comparison(changed, differences)
+    return differences
 
 
 def _run(

@@ -4,8 +4,8 @@ SIMULATION_CONFIG is a SUMO config with one network and one route file, written 
 generate_flows.py or by hand. The controller is network (the programs of the network),
 random, or the controller.json of tuned programs or a trained agent. Everything is checked
 before SUMO starts. With --output-dir the simulation is stored there as simulation.json and
-tripinfo.xml; if that directory already holds a simulation of the same inputs, the new one
-is compared with it first. Described in docs/simulation.md.
+tripinfo.xml; a simulation of the same inputs stored there before is replaced. Run a stored
+simulation again with replay.py. Described in docs/simulation.md.
 """
 
 import argparse
@@ -13,21 +13,12 @@ import logging
 import sys
 from pathlib import Path
 
-from signalcontrol.messages import short_path
+from signalcontrol.messages import format_measures, short_path
 from signalcontrol.simulation import DEFAULT_GUI_DELAY_MS, DEFAULT_SEED, simulate
-
-MEASURES = (
-    ("vehicles", "vehicles", "{:.0f}"),
-    ("unfinished", "still on the way at the end", "{:.0f}"),
-    ("waiting_time_s", "waiting time per vehicle", "{:.1f} s"),
-    ("time_loss_s", "time loss per vehicle", "{:.1f} s"),
-    ("travel_time_s", "travel time per vehicle", "{:.1f} s"),
-    ("depart_delay_s", "depart delay per vehicle", "{:.1f} s"),
-)
 
 
 def main() -> None:
-    """Run the simulation, print its measures and how it compares with a stored one."""
+    """Run the simulation and print its measures."""
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -67,25 +58,13 @@ def main() -> None:
 
     record = simulation.record
     print(f"measures of {record['controller']['name']}, seed {record['seed']}:")
-    for key, label, form in MEASURES:
-        value = record["measures"].get(key)
-        print(f"  {label:<29} {'n/a' if value is None else form.format(value)}")
-
-    comparison = simulation.comparison
-    if comparison is not None:
-        if comparison.controller_changed:
-            print("note: the controller file has changed since the stored simulation")
-        for difference in comparison.differences:
-            print(f"differs: {difference}")
-        if not comparison.differences:
-            print("same as the stored simulation")
+    print("\n".join(format_measures(record["measures"])))
     if simulation.output_dir is None:
         print("not saved: give --output-dir to keep the simulation")
     else:
         print(f"saved to {short_path(simulation.output_dir)}")
-    if comparison is not None and comparison.differences and not comparison.controller_changed:
-        sys.exit("the same inputs gave different measures than the stored simulation")
-
+        replay = f"uv run python scripts/replay.py {short_path(simulation.output_dir)}"
+        print(f"run it again with: {replay}")
 
 if __name__ == "__main__":
     main()

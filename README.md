@@ -73,7 +73,7 @@ From the Kaggle data to a simulation, in five steps. Every script writes only in
    uv run python scripts/simulate.py outputs/traffic/demo-x12/simulation.sumocfg --controller outputs/controllers/dqn-demo/controller.json --gui
    ```
 
-   Running a stored simulation again, for example with `--gui`, compares it with the stored one.
+   `scripts/replay.py outputs/sim/demo-x12-fixed --gui` runs a stored simulation again exactly as it was, saves nothing and checks that it comes out the same.
 
 Steps 2 and 3 give the same files as `examples/counts/kaggle-x12-2017-04-10-10h/` and `examples/simulation_configs/grid-2x2-x12/`. Comparing controllers over many hours and seeds is described in [docs/rl.md](docs/rl.md#evaluation).
 
@@ -81,7 +81,7 @@ Steps 2 and 3 give the same files as `examples/counts/kaggle-x12-2017-04-10-10h/
 
 | Doc | Contents |
 |---|---|
-| [docs/simulation.md](docs/simulation.md) | The steps from data to a simulation, the examples, what is stored where, controllers and `controller.json`, simulating and running again, sumo-gui |
+| [docs/simulation.md](docs/simulation.md) | The steps from data to a simulation, the examples, what is stored where, controllers and `controller.json`, simulating and replaying, sumo-gui |
 | [docs/traffic-generation.md](docs/traffic-generation.md) | The traffic generator as a whole: its two steps, their configs, the SUMO input and using it from code |
 | [docs/junction-counts.md](docs/junction-counts.md) | Junction counts: downloading the data, the model of hourly counts per junction, its config, script and output |
 | [docs/network-flows.md](docs/network-flows.md) | Network flows: how counts are spread over the roads and turns of a network and turned into SUMO routes, config, script and output |
@@ -132,7 +132,7 @@ The project is pinned to Python 3.14, the only version used in development and C
 | `src/trafficgen/` | Traffic generator: downloading data, junction counts in `counts/`, network flows in `flows/`, SUMO routes in `routes/`, both steps with their outputs in `pipeline.py` |
 | `src/signalcontrol/` | Signal control: simulation configs and SUMO in `sumo.py`, controllers in `controllers.py`, simulating in `simulation.py`, reinforcement learning in `rl/`. It does not import `trafficgen`, and `trafficgen` does not import it |
 | `examples/` | Inputs for every step: networks, generator configs, counts and simulation configs |
-| `scripts/` | One script per step: downloading data, generating counts and flows, tuning programs, training agents, simulating |
+| `scripts/` | One script per step: downloading data, generating counts and flows, tuning programs, training agents, simulating, replaying |
 | `notebooks/` | Data analysis, model fit, network flows and the whole generator |
 | `tests/` | Automated tests, grouped by what they need, and small test inputs in `tests/data/` |
 | `docs/` | Documentation of the project parts |

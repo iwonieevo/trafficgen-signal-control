@@ -218,7 +218,7 @@ Per test day, DQN waits 4.7 s, 11.5 s and 4.4 s, against 25.9 s, 25.5 s and 21.4
 
 ## Next steps
 
-- **A tuned fixed-time baseline.** The 90 s program of the network is not tuned for any volume. The programs from Webster's method for `grid-2x2` ([sumo.md](sumo.md#fixed-time-baselines)) show how much tuning changes; the single intersection needs the same, or the comparison runs on the grid.
+- **Against the tuned fixed-time programs.** The results above are against the 90 s program of the network, which is not tuned for any volume. The grid has tuned programs for every traffic level ([sumo.md](sumo.md#fixed-time-baselines)) and the single intersection has none, so the comparison with them runs on the grid.
 - **Cooperation on the grid.** The shared policy sees only its own junction. Observations of neighbouring lights, or a reward of the whole network, may let the lights coordinate, as the offsets of the fixed-time programs do.
 - **Tuning.** Training length, learning rates, `delta_time`, the reward, and several training seeds per algorithm, since one seed shows a direction and not a result.
 - **More traffic levels.** Training and testing at the levels of the fixed-time baselines, x1, x7, x12 and x16, and across the day.

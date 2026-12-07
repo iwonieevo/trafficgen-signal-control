@@ -11,7 +11,7 @@ Every step is one script with one job. It reads the files named on its command l
 | 1. Data (optional) | `download_kaggle_data.py` | Kaggle | `data/raw/`, `data/processed/` | [junction-counts.md](junction-counts.md#running) |
 | 2. Counts (optional) | `generate_counts.py` | Counts config, historical data | `counts.csv`, `counts.json` | [junction-counts.md](junction-counts.md#running) |
 | 3. Flows (optional) | `generate_flows.py` | Flows config, network, `counts.csv` | `simulation.sumocfg`, `routes.rou.xml`, `flows.json`, `generation/` | [network-flows.md](network-flows.md#running) |
-| 4. Controllers (optional) | `tune_fixed_time.py`, `train_agent.py` | Simulation configs | `controller.json` with `programs.add.xml`, or with `model.zip` and `monitor.csv` | [sumo.md](sumo.md#fixed-time-baselines), [rl.md](rl.md) |
+| 4. Controllers (optional) | `tune_fixed_time.py`, `train_agent.py` | Simulation configs | `controller.json` with `programs.add.xml`, or with `model.zip`, `monitor.csv` and `progress.csv` | [sumo.md](sumo.md#fixed-time-baselines), [rl.md](rl.md) |
 | 5. Simulation | `simulate.py` | A simulation config, a controller | `simulation.json`, `tripinfo.xml` | this doc |
 | Replay (optional) | `replay.py` | A stored simulation | Nothing | [Replay](#replay) |
 

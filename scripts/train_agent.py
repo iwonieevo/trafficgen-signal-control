@@ -2,7 +2,7 @@
 
 The traffic is one or more simulation configs on the same network; every training episode
 draws one of them. The agent is saved as a controller in --output-dir: model.zip,
-controller.json and monitor.csv. It runs with:
+controller.json, monitor.csv and progress.csv. It runs with:
 uv run python scripts/simulate.py <simulation config> --controller <output dir>/controller.json
 Described in docs/rl.md.
 """

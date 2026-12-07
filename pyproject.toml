@@ -50,13 +50,16 @@ explicit = true
 torch = { index = "pytorch-cpu" }
 
 [tool.uv.build-backend]
-module-name = "trafficgen"
+module-name = ["trafficgen", "signalcontrol"]
 
 [tool.ruff]
 line-length = 100
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["trafficgen", "signalcontrol"]
 
 [tool.pyright]
 typeCheckingMode = "standard"

@@ -7,7 +7,7 @@ inserts the yellow phase and enforces the minimum and maximum green time.
 - ``SignalControlEnv``: a network with one traffic light, as a standard Gymnasium
   environment.
 - ``MultiSignalControlEnv``: a network with several traffic lights, such as ``grid-2x2``,
-  with one agent per light. ``trafficgen.rl.multi_agent`` lets one shared policy learn
+  with one agent per light. ``signalcontrol.rl.multi_agent`` lets one shared policy learn
   from all of them.
 
 For every traffic light:
@@ -18,9 +18,9 @@ For every traffic light:
 - Reward: by default the decrease of the waiting time at the light since the previous
   decision.
 
-Traffic comes from one or more route files: the fixed demand of a scenario, or the routes
-of runs of the traffic generator. With several files, every episode draws one of them, so
-an agent can be trained on different days, hours or volumes.
+Traffic comes from the route files of one or more simulation configs, SUMO configs with a
+network and a route file, written by the traffic generator or by hand. With several, every
+episode draws one of them, so an agent can be trained on different days, hours or volumes.
 
 With ``fixed_time=True`` the actions are ignored and the traffic lights run the programs of
 the network, or the programs of ``additional_files``. This is the fixed-time baseline in
@@ -36,7 +36,6 @@ import contextlib
 import io
 import os
 import sys
-import xml.etree.ElementTree as ElementTree
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,22 +44,15 @@ from typing import Any
 import gymnasium as gym
 import numpy as np
 
-from trafficgen.simulation.feed import SUMO_MAX_SEED
+from signalcontrol.sumo import (
+    SUMO_MAX_SEED,
+    SimulationFiles,
+    last_departure,
+    set_sumo_home,
+    traffic_lights,
+)
 
 REWARDS = ("diff-waiting-time", "average-speed", "queue", "pressure")
-
-
-@dataclass(frozen=True)
-class ScenarioFiles:
-    """Input files of a SUMO scenario or of a run of the traffic generator.
-
-    Attributes:
-        net_file: Road network with traffic lights.
-        route_file: Vehicles, routes and flows.
-    """
-
-    net_file: Path
-    route_file: Path
 
 
 @dataclass(frozen=True)
@@ -78,7 +70,7 @@ class EnvSettings:
         fixed_time: Run the programs of the network and ignore the actions.
         gui: Whether to show the simulation in SUMO-GUI.
         additional_files: SUMO additional files loaded in every episode, for example the
-            tuned fixed-time programs ``controllers/<name>/programs.add.xml`` of a scenario.
+            tuned fixed-time programs ``programs.add.xml`` of a controller.
     """
 
     num_seconds: int | None = None
@@ -110,96 +102,6 @@ class EnvSettings:
         for path in self.additional_files:
             if not Path(path).is_file():
                 raise ValueError(f"additional file not found: {path}")
-
-
-def scenario_files(config: Path) -> ScenarioFiles:
-    """Read the network and route files from a ``.sumocfg`` file.
-
-    Args:
-        config: SUMO configuration of a scenario, or ``run.sumocfg`` of a generated run.
-
-    Returns:
-        Absolute paths of the input files.
-
-    Raises:
-        ValueError: If the configuration does not name exactly one network and one route
-            file, or if a file does not exist.
-    """
-    root = ElementTree.parse(config).getroot()
-    files = {}
-    for option in ("net-file", "route-files"):
-        element = root.find(f"input/{option}")
-        names = [] if element is None else element.get("value", "").split(",")
-        names = [name.strip() for name in names if name.strip()]
-        if len(names) != 1:
-            raise ValueError(f"{config.name} must name exactly one {option}, found {len(names)}")
-        path = (config.parent / names[0]).resolve()
-        if not path.is_file():
-            raise ValueError(f"{config.name} names a missing file: {names[0]}")
-        files[option] = path
-    return ScenarioFiles(net_file=files["net-file"], route_file=files["route-files"])
-
-
-def last_departure(route_file: Path) -> int:
-    """Find when the last vehicle of a route file departs.
-
-    Args:
-        route_file: SUMO routes with ``vehicle``, ``trip`` or ``flow`` elements.
-
-    Returns:
-        The latest ``depart`` of a vehicle or trip, or ``end`` of a flow, in whole
-        seconds rounded up.
-
-    Raises:
-        ValueError: If the file has no vehicles with numeric times.
-    """
-    times = []
-    for _, element in ElementTree.iterparse(route_file):
-        if element.tag not in ("vehicle", "trip", "flow"):
-            continue
-        attribute = "end" if element.tag == "flow" else "depart"
-        try:
-            times.append(float(element.get(attribute, "")))
-        except ValueError:
-            continue
-        finally:
-            element.clear()
-    if not times:
-        raise ValueError(f"{route_file.name} has no vehicles with a numeric departure time")
-    return int(-(-max(times) // 1))
-
-
-def count_traffic_lights(net_file: Path) -> int:
-    """Count the traffic lights of a SUMO network without starting SUMO.
-
-    Args:
-        net_file: SUMO network.
-
-    Returns:
-        The number of distinct ``tlLogic`` ids.
-    """
-    ids = set()
-    for _, element in ElementTree.iterparse(net_file):
-        if element.tag == "tlLogic":
-            ids.add(element.get("id"))
-    return len(ids)
-
-
-def set_sumo_home() -> None:
-    """Point ``SUMO_HOME`` to the ``eclipse-sumo`` package, which sumo-rl requires.
-
-    A ``SUMO_HOME`` that is already set is kept, so a separate SUMO installation works too.
-
-    Raises:
-        RuntimeError: If ``SUMO_HOME`` is not set and the package is not installed.
-    """
-    if "SUMO_HOME" in os.environ:
-        return
-    try:
-        import sumo  # pyright: ignore[reportMissingImports]
-    except ImportError as error:
-        raise RuntimeError("SUMO not found. Install it with: uv sync, or set SUMO_HOME") from error
-    os.environ["SUMO_HOME"] = sumo.SUMO_HOME  # pyright: ignore[reportAttributeAccessIssue]
 
 
 def _no_whitespace(path: str) -> str:
@@ -402,7 +304,7 @@ class MultiSignalControlEnv:
     id. ``reset`` takes the same seed and options as ``SignalControlEnv``.
 
     All traffic lights must have the same observation and action space, so that one policy
-    can control every one of them (parameter sharing, see ``trafficgen.rl.multi_agent``).
+    can control every one of them (parameter sharing, see ``signalcontrol.rl.multi_agent``).
 
     Attributes:
         ts_ids: Ids of the traffic lights, sorted.
@@ -516,17 +418,17 @@ class MultiSignalControlEnv:
 
 
 def make_env(
-    files: ScenarioFiles | Sequence[ScenarioFiles],
+    files: SimulationFiles | Sequence[SimulationFiles],
     settings: EnvSettings | None = None,
     **sumo_rl_options: Any,
 ) -> SignalControlEnv | MultiSignalControlEnv:
-    """Create a signal control environment from scenario files.
+    """Create a signal control environment from the files of simulation configs.
 
     A network with one traffic light gets a ``SignalControlEnv``. A network with several
     gets a ``MultiSignalControlEnv``, with one agent per light.
 
     Args:
-        files: Files of one scenario or run, or of several runs on the same network.
+        files: Files of one simulation config, or of several on the same network.
         settings: Environment settings. Defaults to ``EnvSettings()``.
         **sumo_rl_options: Other arguments of ``sumo_rl.SumoEnvironment``.
 
@@ -534,17 +436,17 @@ def make_env(
         The environment. Call ``close`` when done, to stop SUMO.
 
     Raises:
-        ValueError: If the runs use different networks, or the network has no traffic
+        ValueError: If the configs use different networks, or the network has no traffic
             light.
     """
-    runs = [files] if isinstance(files, ScenarioFiles) else list(files)
-    if not runs:
-        raise ValueError("at least one scenario or run is needed")
-    networks = {run.net_file.resolve() for run in runs}
+    configs = [files] if isinstance(files, SimulationFiles) else list(files)
+    if not configs:
+        raise ValueError("at least one simulation config is needed")
+    networks = {config.net_file.resolve() for config in configs}
     if len(networks) != 1:
-        raise ValueError(f"all runs must use the same network, found {len(networks)}")
-    net_file, route_files = runs[0].net_file, [run.route_file for run in runs]
-    lights = count_traffic_lights(net_file)
+        raise ValueError(f"all simulation configs must use the same network, found {len(networks)}")
+    net_file, route_files = configs[0].net_file, [config.route_file for config in configs]
+    lights = len(traffic_lights(net_file))
     if lights == 0:
         raise ValueError(f"expected at least one traffic light, found 0 in {net_file.name}")
     if lights == 1:

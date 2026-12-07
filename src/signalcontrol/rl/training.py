@@ -16,9 +16,10 @@ default hyperparameters below are a starting point for tuning, not tuned values:
 Training logs what it trains on and one line per training episode to the ``logging``
 logger of this module, at level INFO; the scripts show these messages.
 
-A trained agent is a directory with ``model.zip`` (the network, loaded with
-``load_agent``), ``training.json`` (what it was trained on and how) and ``monitor.csv``
-(the reward and length of every training episode).
+A trained agent is a controller directory (see ``signalcontrol.controllers``) with
+``model.zip`` (the network, loaded with ``load_agent``), ``controller.json`` (the network,
+the algorithm and settings it runs with, and how it was trained) and ``monitor.csv`` (the
+reward and length of every training episode).
 
 Sources:
 
@@ -30,10 +31,10 @@ Sources:
 - sumo-rl examples: https://github.com/LucasAlegre/sumo-rl/tree/main/experiments
 """
 
-import json
 import logging
 import math
 import time
+from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -45,11 +46,12 @@ from stable_baselines3.common.callbacks import BaseCallback
 from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.vec_env import VecMonitor
 
-from trafficgen.rl.env import MultiSignalControlEnv, SignalControlEnv, last_departure
-from trafficgen.rl.evaluation import Policy
-from trafficgen.rl.multi_agent import SharedPolicyVecEnv
-from trafficgen.scenarios import short_path, traffic_name
-from trafficgen.timeutils import format_duration
+from signalcontrol.controllers import AGENT_SETTINGS, MODEL_FILE, write_controller
+from signalcontrol.messages import format_duration, short_path
+from signalcontrol.rl.env import MultiSignalControlEnv, SignalControlEnv
+from signalcontrol.rl.evaluation import Policy
+from signalcontrol.rl.multi_agent import SharedPolicyVecEnv
+from signalcontrol.sumo import last_departure
 
 logger = logging.getLogger(__name__)
 
@@ -146,12 +148,12 @@ def _log_plan(
     else:
         lengths = f"{min(seconds)} to {max(seconds)} s, a decision every {settings.delta_time} s"
         decisions = f"{min(per_episode)} to {max(per_episode)} decisions per episode"
-    names = [traffic_name(route) for route in env.route_files]
+    names = [route.parent.name for route in env.route_files]
     if len(names) == 1:
         traffic = f"{names[0]}, in every episode"
     else:
         more = f" and {len(names) - 4} more" if len(names) > 4 else ""
-        traffic = f"{len(names)} route files, one per episode: {', '.join(names[:4])}{more}"
+        traffic = f"{len(names)} simulation configs, one per episode: {', '.join(names[:4])}{more}"
 
     total = f"{total_timesteps} decisions"
     if algorithm == "ppo":
@@ -179,19 +181,22 @@ def train_agent(
     output_dir: str | Path,
     seed: int = 0,
     hyperparameters: dict[str, Any] | None = None,
+    simulation_configs: Sequence[Path] | None = None,
 ) -> Path:
-    """Train an agent and save it with its settings and training log.
+    """Train an agent and save it as a controller, with its training log.
 
     Args:
         algorithm: ``dqn`` or ``ppo``.
         env: The environment to train in. With several traffic lights, one policy learns
-            from all of them, see ``trafficgen.rl.multi_agent``. It is closed at the end.
+            from all of them, see ``signalcontrol.rl.multi_agent``. It is closed at the end.
         total_timesteps: Number of decisions to train on, over all traffic lights: four
             lights that decide once count as four.
-        output_dir: Directory of the agent. It is created if needed.
+        output_dir: Directory of the controller. It is created if needed; see
+            ``signalcontrol.sumo.prepare_output_dir`` to check it first.
         seed: Seed of the network, the exploration and the training episodes.
         hyperparameters: Changes to ``DEFAULT_HYPERPARAMETERS`` of the algorithm, as
             keyword arguments of the Stable-Baselines3 class.
+        simulation_configs: The simulation configs of the route files, for the record.
 
     Returns:
         Path of the saved ``model.zip``.
@@ -224,46 +229,55 @@ def train_agent(
     finally:
         monitored.close()
 
-    model.save(output / "model.zip")
-    info = {
-        "algorithm": algorithm,
-        "total_timesteps": total_timesteps,
-        "seed": seed,
-        "hyperparameters": parameters,
-        "traffic_lights": list(env.ts_ids),
-        "net_file": str(env.net_file),
-        "route_files": [str(path) for path in env.route_files],
-        "env_settings": asdict(env.settings),
-        "training_seconds": round(seconds, 1),
-    }
-    (output / "training.json").write_text(json.dumps(info, indent=2) + "\n")
+    model.save(output / MODEL_FILE)
+    settings = asdict(env.settings)
+    traffic = (
+        {"simulation_configs": [Path(path).resolve().as_posix() for path in simulation_configs]}
+        if simulation_configs is not None
+        else {"route_files": [path.resolve().as_posix() for path in env.route_files]}
+    )
+    write_controller(
+        output,
+        "agent",
+        env.net_file,
+        made_by={
+            "script": "train_agent.py",
+            **traffic,
+            "total_timesteps": total_timesteps,
+            "seed": seed,
+            "num_seconds": env.settings.num_seconds,
+            "hyperparameters": parameters,
+            "training_seconds": round(seconds, 1),
+        },
+        agent={
+            "algorithm": algorithm,
+            "env_settings": {key: settings[key] for key in AGENT_SETTINGS},
+        },
+    )
     logger.info(f"trained in {format_duration(seconds)}, saved to {short_path(output)}")
-    return output / "model.zip"
+    return output / MODEL_FILE
 
 
-def load_agent(path: str | Path) -> tuple[BaseAlgorithm, Policy]:
+def load_agent(model_file: str | Path, algorithm: str) -> tuple[BaseAlgorithm, Policy]:
     """Load a trained agent.
 
     Args:
-        path: ``model.zip`` of an agent, or its directory.
+        model_file: ``model.zip`` of an agent.
+        algorithm: ``dqn`` or ``ppo``, as in its ``controller.json``.
 
     Returns:
         The model, and a policy that picks the most likely action, for evaluation.
 
     Raises:
         FileNotFoundError: If there is no model at the path.
-        ValueError: If ``training.json`` names an unknown algorithm.
+        ValueError: If the algorithm is unknown, or the model cannot be loaded with it.
     """
-    model_file = Path(path)
-    if model_file.is_dir():
-        model_file = model_file / "model.zip"
+    model_file = Path(model_file)
     if not model_file.is_file():
         raise FileNotFoundError(f"no trained agent at {model_file}")
-    info_file = model_file.parent / "training.json"
-    algorithm = json.loads(info_file.read_text())["algorithm"] if info_file.is_file() else None
-    if algorithm is not None and algorithm not in ALGORITHMS:
-        raise ValueError(f"{info_file} names an unknown algorithm: {algorithm!r}")
-    classes = [ALGORITHMS[algorithm]] if algorithm else list(ALGORITHMS.values())
+    if algorithm not in ALGORITHMS:
+        raise ValueError(f"unknown algorithm {algorithm!r}. Available: {', '.join(ALGORITHMS)}")
+    classes = [ALGORITHMS[algorithm]]
 
     errors = []
     for cls in classes:

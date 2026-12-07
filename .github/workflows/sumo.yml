@@ -5,9 +5,11 @@ on:
     paths: &sumo-paths
       - ".github/workflows/sumo.yml"
       - "pyproject.toml"
+      - "examples/**"
       - "scripts/**"
-      - "scenarios/**"
       - "src/**"
+      - "tests/conftest.py"
+      - "tests/data/**"
       - "tests/sumo/**"
       - "uv.lock"
   push:

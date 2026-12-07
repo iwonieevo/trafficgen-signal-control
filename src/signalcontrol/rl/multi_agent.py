@@ -27,7 +27,7 @@ import numpy as np
 from stable_baselines3.common.vec_env import VecEnv
 from stable_baselines3.common.vec_env.base_vec_env import VecEnvIndices, VecEnvStepReturn
 
-from trafficgen.rl.env import MultiSignalControlEnv
+from signalcontrol.rl.env import MultiSignalControlEnv
 
 
 class SharedPolicyVecEnv(VecEnv):

@@ -1,18 +1,18 @@
-"""Read the TOML config file shared by the parts of the generator.
+"""Read the TOML config files of the generator.
 
-One file describes a whole setup. Each part reads and checks only its own sections:
+There are two kinds of config, one per step, and each step reads only its own:
 
-- ``[[junctions]]``: read by both parts. Both use ``id``, junction counts use ``data`` and
-  network flows use ``node``.
-- ``[counts]``: junction counts.
-- ``[network]``, ``[flows]``, ``[[roads]]`` and ``[[turns]]``: network flows.
-- ``[sumo]``, and the network file of ``[network]``: the SUMO input.
+- Junction counts (``trafficgen.counts.config``): ``[[junctions]]`` with ``id`` and ``data``.
+- Network flows (``trafficgen.flows.config``): ``network``, ``turn_preferences``,
+  ``[[junctions]]`` with ``id`` and ``node``, and ``[flows]``.
 
-The format is described in docs/traffic-generation.md.
+A config describes a setup that can be reused. The choices of one call, such as the time
+range, the seed or the scale, are options of the scripts and functions, not config. The
+formats are described in docs/junction-counts.md and docs/network-flows.md.
 """
 
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import MISSING, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -20,35 +20,37 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
 
-SECTIONS = ("junctions", "counts", "network", "flows", "roads", "turns", "sumo")
-JUNCTION_KEYS = ("id", "data", "node")
 
-
-def read_config(path: str | Path) -> dict[str, Any]:
-    """Read a config file and check its top-level sections.
+def read_config(path: str | Path, allowed_keys: Sequence[str]) -> dict[str, Any]:
+    """Read a config file and check its top-level keys and sections.
 
     Args:
         path: TOML config file.
+        allowed_keys: Top-level keys and sections of this kind of config.
 
     Returns:
         The parsed file.
 
     Raises:
-        ValueError: If the file has a section that no part reads, for example a typo.
+        ValueError: If the file has a key or section that is not allowed, for example a
+            typo or a section of the other kind of config.
     """
     with Path(path).open("rb") as file:
         config_tables = tomllib.load(file)
-    unknown = sorted(set(config_tables) - set(SECTIONS))
+    unknown = sorted(set(config_tables) - set(allowed_keys))
     if unknown:
-        raise ValueError(f"{path}: unknown sections {unknown}, allowed: {list(SECTIONS)}")
+        raise ValueError(f"{path}: unknown keys {unknown}, allowed: {list(allowed_keys)}")
     return config_tables
 
 
-def junction_ids(config_tables: Mapping[str, Any]) -> tuple[str, ...]:
-    """Read the ids of the junctions, which both parts use as keys.
+def junction_ids(
+    config_tables: Mapping[str, Any], allowed_keys: Sequence[str]
+) -> tuple[str, ...]:
+    """Read the ids of the junctions, which both steps use as keys.
 
     Args:
         config_tables: A parsed config file.
+        allowed_keys: Keys a junction may have in this kind of config.
 
     Returns:
         Junction ids in the order of the file.
@@ -63,11 +65,11 @@ def junction_ids(config_tables: Mapping[str, Any]) -> tuple[str, ...]:
     if any("id" not in table for table in tables):
         raise ValueError("every junction needs an 'id'")
     for table in tables:
-        unknown = sorted(set(table) - set(JUNCTION_KEYS))
+        unknown = sorted(set(table) - set(allowed_keys))
         if unknown:
             raise ValueError(
                 f"junction {table['id']!r} has unknown keys {unknown}, "
-                f"allowed: {list(JUNCTION_KEYS)}"
+                f"allowed: {list(allowed_keys)}"
             )
     ids = tuple(str(table["id"]) for table in tables)
     if len(set(ids)) != len(ids):
@@ -87,9 +89,8 @@ def parse_table[T: DataclassInstance](
         table: Keys and values of the table.
         dataclass_type: Dataclass to create. Its fields are the allowed keys, and fields
             without a default are required.
-        table_name: Name of the table in error messages, for example ``"road 'A_B'"``.
-        renamed_keys: TOML keys that differ from the field names, for example
-            ``{"from": "from_junction"}``.
+        table_name: Name of the table in error messages, for example ``"[flows]"``.
+        renamed_keys: TOML keys that differ from the field names.
 
     Returns:
         The created dataclass. Its own checks run as usual.

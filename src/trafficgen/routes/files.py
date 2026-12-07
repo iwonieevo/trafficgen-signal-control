@@ -7,12 +7,20 @@ interval of 3600 seconds.
 import os
 import xml.etree.ElementTree as ElementTree
 from pathlib import Path
+from typing import Literal, get_args
 
 import numpy as np
 import pandas as pd
 
-from trafficgen.simulation.config import Departures
 from trafficgen.timeutils import SECONDS_PER_HOUR
+
+Departures = Literal["poisson", "uniform"]
+"""How the vehicles of one hour depart. ``poisson``: at random times, so the number per hour
+varies around the flow. ``uniform``: evenly spaced, with the fractions of a vehicle carried
+over to the next hour, so the number per hour follows the flow as closely as whole vehicles
+can."""
+
+DEPARTURES: tuple[str, ...] = get_args(Departures)
 
 # Random departures need a positive rate: smaller flows are left out of their hour.
 MIN_POISSON_VEHICLES_PER_HOUR = 0.01
@@ -115,9 +123,9 @@ def write_turn_ratios(turn_flows: pd.DataFrame, start: pd.Timestamp, path: Path)
 def write_sumo_config(path: Path, net_file: Path, route_file: Path) -> None:
     """Write a SUMO config that loads a network with a route file.
 
-    Paths are written relative to the config, so a run directory can be moved together
-    with its scenario. The simulation starts at second 0 and ends when every vehicle has
-    left the network.
+    Paths are written relative to the config, so the config can be moved or committed
+    together with its network. The simulation starts at second 0 and ends when every
+    vehicle has left the network.
 
     Args:
         path: SUMO config file to write.

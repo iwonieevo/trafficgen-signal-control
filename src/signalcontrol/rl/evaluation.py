@@ -1,6 +1,5 @@
-"""Measure controllers in the signal control environment, on the same traffic and seeds.
+"""Measure an episode of the signal control environment from the trips of every vehicle.
 
-Every controller runs the same episodes: the same route file and SUMO seed per episode.
 The measures come from the trips SUMO writes for every vehicle, so they describe what
 drivers experience and do not depend on the reward of an agent:
 
@@ -12,29 +11,21 @@ drivers experience and do not depend on the reward of an agent:
 Vehicles still on the way at the end of an episode are included with the values they have
 reached so far, and counted in ``unfinished``.
 
-Every episode is logged at level INFO, with the ``logging`` logger of this module.
-
 Sources:
 
 - SUMO trip information: https://sumo.dlr.de/docs/Simulation/Output/TripInfo.html
 """
 
-import logging
 import tempfile
-import time
 import xml.etree.ElementTree as ElementTree
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from trafficgen.rl.env import MultiSignalControlEnv, SignalControlEnv
-from trafficgen.scenarios import traffic_name
-from trafficgen.timeutils import format_duration
-
-logger = logging.getLogger(__name__)
+from signalcontrol.rl.env import MultiSignalControlEnv, SignalControlEnv
 
 Policy = Callable[[np.ndarray], Any]
 """Chooses an action for an observation."""
@@ -141,65 +132,3 @@ def _run_multi_agent(
         decisions += 1
         total_reward += sum(rewards.values())
     return decisions, total_reward
-
-
-def evaluate(
-    controllers: Mapping[str, tuple[SignalControlEnv | MultiSignalControlEnv, Policy | None]],
-    seeds: Sequence[int],
-    route_files: Sequence[Path] | None = None,
-) -> pd.DataFrame:
-    """Run every controller on the same episodes.
-
-    Args:
-        controllers: Name of each controller, with its environment and policy. A fixed-time
-            controller is an environment created with ``fixed_time=True``.
-        seeds: One episode per seed.
-        route_files: Route files to run, each with every seed. ``None`` lets every
-            episode draw one of the files of its environment.
-
-    Returns:
-        One row per controller and episode, with the columns ``controller``, ``seed``,
-        ``route_file`` and the measures of ``run_episode``.
-    """
-    rows = []
-    routes: Sequence[Path | None] = route_files if route_files is not None else [None]
-    total = len(controllers) * len(routes) * len(seeds)
-    traffic = f"{len(routes)} route files" if route_files is not None else "drawn route files"
-    logger.info(
-        f"evaluating {len(controllers)} controllers on {traffic} with {len(seeds)} seeds: "
-        f"{total} episodes"
-    )
-    for name, (env, policy) in controllers.items():
-        for route in routes:
-            for seed in seeds:
-                started = time.perf_counter()
-                result = run_episode(env, policy, seed, route)
-                logger.info(
-                    f"[{len(rows) + 1:>{len(str(total))}}/{total}] {name}, "
-                    f"{traffic_name(env.route_file)}, seed {seed}: waiting "
-                    f"{result['waiting_time_s']:.1f} s per vehicle, {result['vehicles']:.0f} "
-                    f"vehicles ({format_duration(time.perf_counter() - started)})"
-                )
-                rows.append(
-                    {"controller": name, "seed": seed, "route_file": str(env.route_file), **result}
-                )
-    return pd.DataFrame(rows)
-
-
-def summarize(results: pd.DataFrame) -> pd.DataFrame:
-    """Average the episodes of every controller.
-
-    Args:
-        results: Output of ``evaluate``.
-
-    Returns:
-        One row per controller, in the order of ``results``: the mean of every measure
-        and its standard deviation over the episodes, and the number of episodes.
-    """
-    columns = ["vehicles", "unfinished", *MEASURES, "reward"]
-    groups = results.groupby("controller", sort=False)[columns]
-    summary = groups.mean()
-    spread = groups.std(ddof=1).add_suffix("_std")[[f"{name}_std" for name in MEASURES]]
-    summary = summary.join(spread)
-    summary["episodes"] = results.groupby("controller", sort=False).size()
-    return summary

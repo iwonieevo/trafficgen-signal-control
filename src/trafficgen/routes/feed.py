@@ -1,5 +1,6 @@
 """Turn the network flows into SUMO input: entry flows, turn shares and routes from jtrrouter."""
 
+import re
 import subprocess
 import xml.etree.ElementTree as ElementTree
 from collections.abc import Mapping
@@ -7,17 +8,26 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from trafficgen.flows.result import NetworkFlows
-from trafficgen.simulation.config import Departures
-from trafficgen.simulation.files import (
+from trafficgen.routes.files import (
+    DEPARTURES,
+    Departures,
     simulation_seconds,
     write_entry_flows,
     write_sumo_config,
     write_turn_ratios,
 )
-from trafficgen.simulation.tools import find_sumo_program
+from trafficgen.routes.tools import find_sumo_program
 from trafficgen.timeutils import SECONDS_PER_HOUR
 
 SUMO_MAX_SEED = 2**31 - 1
+ROUTE_FILE = "routes.rou.xml"
+CONFIG_FILE = "simulation.sumocfg"
+FLOW_FILE = "entry_flows.xml"
+TURN_FILE = "turn_ratios.xml"
+
+# jtrrouter writes its own options, with the paths of this machine, as a comment at the top
+# of the route file. The record of the run already holds them, so the comment is removed.
+_GENERATOR_COMMENT = re.compile(r"\s*<!-- generated on .*?-->", re.DOTALL)
 
 
 @dataclass(frozen=True)
@@ -25,7 +35,7 @@ class SumoInput:
     """The SUMO input of one run. Simulation second 0 is the start of the first hour.
 
     Attributes:
-        net_file: SUMO network file, the one of the scenario.
+        net_file: SUMO network file.
         route_file: Vehicles with their departure times and routes, written by ``jtrrouter``.
             Load it with the network, for example in SUMO or an RL environment.
         config_file: SUMO config with the network and the route file, ready to run.
@@ -67,6 +77,7 @@ def write_sumo_input(
     output_dir: str | Path,
     seed: int,
     departures: Departures = "poisson",
+    work_dir: str | Path | None = None,
 ) -> SumoInput:
     """Write the SUMO input for network flows and build the routes with ``jtrrouter``.
 
@@ -77,35 +88,43 @@ def write_sumo_input(
     Args:
         flows: Network flows whose road ids are the edge ids of ``net_file``.
         net_file: SUMO network file.
-        output_dir: Directory for the files. It is created if needed.
+        output_dir: Directory of the route file and the SUMO config. It is created if
+            needed.
         seed: Seed of ``jtrrouter``.
-        departures: ``poisson`` or ``uniform``, see ``SumoSettings``.
+        departures: ``poisson`` or ``uniform``, see ``Departures``.
+        work_dir: Directory of the flow and turn files, the input of ``jtrrouter``.
+            ``output_dir`` if None.
 
     Returns:
         The written files.
 
     Raises:
-        ValueError: If a road has a through share below 1.
+        ValueError: If ``departures`` is unknown or a road has a through share below 1.
         RuntimeError: If ``jtrrouter`` fails, for example because a road is not in the
             network.
         FileNotFoundError: If SUMO is not installed.
     """
+    if departures not in DEPARTURES:
+        raise ValueError(f"departures must be one of {list(DEPARTURES)}, not {departures!r}")
     roads = flows.roads
     check_through_shares(dict(zip(roads["road"], roads["through_share"], strict=True)))
     net_file, output_dir = Path(net_file), Path(output_dir)
+    work = Path(work_dir) if work_dir is not None else output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
+    work.mkdir(parents=True, exist_ok=True)
     start = flows.junction_balance["datetime"].min()
     end_s = int(simulation_seconds(flows.junction_balance["datetime"], start).max())
     end_s += SECONDS_PER_HOUR
 
-    flow_file = output_dir / "entry_flows.xml"
-    turn_file = output_dir / "turn_ratios.xml"
-    route_file = output_dir / "routes.rou.xml"
-    config_file = output_dir / "run.sumocfg"
+    flow_file = work / FLOW_FILE
+    turn_file = work / TURN_FILE
+    route_file = output_dir / ROUTE_FILE
+    config_file = output_dir / CONFIG_FILE
     write_entry_flows(flows.entry_flows, start, flow_file, departures)
     write_turn_ratios(flows.turn_flows, start, turn_file)
     exit_roads = roads.loc[roads["kind"] == "exit", "road"]
     _run_jtrrouter(net_file, flow_file, turn_file, list(exit_roads), route_file, seed)
+    route_file.write_text(_GENERATOR_COMMENT.sub("", route_file.read_text(), count=1))
     write_sumo_config(config_file, net_file, route_file)
 
     return SumoInput(

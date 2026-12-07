@@ -1,13 +1,11 @@
-"""Simulate traffic with a chosen traffic light controller, or replay a stored simulation.
+"""Step 5: simulate a simulation config with one traffic light controller and one SUMO seed.
 
-  simulate.py TRAFFIC [--controller C] [--seed N] [--gui] [--delay MS]
-  simulate.py --replay SIM_DIR [--gui] [--delay MS]
-
-TRAFFIC is a run directory of generate_traffic.py, whose simulation is stored in
-TRAFFIC/sim/<controller>-seed<N>/, or the name of a scenario for a first look at its demo
-demand, which stores nothing. A replay writes nothing either. Controllers are chosen, not
-fitted: network, random, or the name of tuned programs or a trained agent in the
-controllers/ directory of the scenario. Described in docs/simulation.md.
+SIMULATION_CONFIG is a SUMO config with one network and one route file, written by
+generate_flows.py or by hand. The controller is network (the programs of the network),
+random, or the controller.json of tuned programs or a trained agent. Everything is checked
+before SUMO starts. With --output-dir the simulation is stored there as simulation.json and
+tripinfo.xml; if that directory already holds a simulation of the same inputs, the new one
+is compared with it first. Described in docs/simulation.md.
 """
 
 import argparse
@@ -15,8 +13,8 @@ import logging
 import sys
 from pathlib import Path
 
-from trafficgen.control import DEFAULT_GUI_DELAY_MS, DEFAULT_SEED, replay, simulate
-from trafficgen.scenarios import short_path
+from signalcontrol.messages import short_path
+from signalcontrol.simulation import DEFAULT_GUI_DELAY_MS, DEFAULT_SEED, simulate
 
 MEASURES = (
     ("vehicles", "vehicles", "{:.0f}"),
@@ -28,29 +26,16 @@ MEASURES = (
 )
 
 
-def print_measures(measures: dict) -> None:
-    """Print the measures of a simulation."""
-    for key, label, form in MEASURES:
-        value = measures.get(key)
-        print(f"  {label:<29} {'n/a' if value is None else form.format(value)}")
-
-
 def main() -> None:
-    """Run the simulation or the replay, print its measures and where it is stored."""
+    """Run the simulation, print its measures and how it compares with a stored one."""
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument(
-        "traffic", nargs="?", help="run directory of generate_traffic.py, or a scenario name"
-    )
-    parser.add_argument(
-        "--replay", type=Path, metavar="SIM_DIR", help="stored simulation to run again"
-    )
+    parser.add_argument("simulation_config", type=Path, help="SUMO config (.sumocfg)")
     parser.add_argument(
         "--controller",
         default="network",
-        help="network (default), random, or the name of a controller in controllers/ of "
-        "the scenario, such as fixed-x12 or dqn-x12",
+        help="network (default), random, or the path of a controller.json",
     )
     parser.add_argument(
         "--seed", type=int, default=DEFAULT_SEED, help=f"SUMO seed (default {DEFAULT_SEED})"
@@ -62,39 +47,44 @@ def main() -> None:
         default=DEFAULT_GUI_DELAY_MS,
         help=f"with --gui: milliseconds per simulated second (default {DEFAULT_GUI_DELAY_MS})",
     )
+    parser.add_argument(
+        "--output-dir", type=Path, help="directory to store the simulation (default: not saved)"
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
-    if (args.traffic is None) == (args.replay is None):
-        parser.error("give either the traffic to simulate or --replay SIM_DIR")
-    if args.replay is not None and (
-        args.controller != parser.get_default("controller") or args.seed != DEFAULT_SEED
-    ):
-        parser.error("--controller and --seed come from the simulation with --replay")
-
     try:
-        if args.replay is None:
-            simulation = simulate(args.traffic, args.controller, args.seed, args.gui, args.delay)
-            record = simulation.record
-            print(f"measures of {record['controller']['name']}, seed {record['seed']}:")
-            print_measures(record["measures"])
-            if simulation.sim_dir is None:
-                print("not stored: the demo demand of a scenario has no run to store into")
-            else:
-                print(f"saved to {short_path(simulation.sim_dir)}")
-        else:
-            result = replay(args.replay, args.gui, args.delay)
-            print(f"replay of {result.record['controller']['name']}, seed {result.record['seed']}:")
-            print_measures(result.measures)
-            for path in result.changed:
-                print(f"note: {path} has changed since the simulation")
-            for difference in result.differences:
-                print(f"differs: {difference}")
-            if result.differences:
-                sys.exit("the replay differs from the stored simulation")
-            print("same as the stored simulation")
-    except ValueError as error:
+        simulation = simulate(
+            args.simulation_config,
+            args.controller,
+            args.seed,
+            args.gui,
+            args.delay,
+            args.output_dir,
+        )
+    except (ValueError, FileNotFoundError) as error:
         sys.exit(f"error: {error}")
+
+    record = simulation.record
+    print(f"measures of {record['controller']['name']}, seed {record['seed']}:")
+    for key, label, form in MEASURES:
+        value = record["measures"].get(key)
+        print(f"  {label:<29} {'n/a' if value is None else form.format(value)}")
+
+    comparison = simulation.comparison
+    if comparison is not None:
+        if comparison.controller_changed:
+            print("note: the controller file has changed since the stored simulation")
+        for difference in comparison.differences:
+            print(f"differs: {difference}")
+        if not comparison.differences:
+            print("same as the stored simulation")
+    if simulation.output_dir is None:
+        print("not saved: give --output-dir to keep the simulation")
+    else:
+        print(f"saved to {short_path(simulation.output_dir)}")
+    if comparison is not None and comparison.differences and not comparison.controller_changed:
+        sys.exit("the same inputs gave different measures than the stored simulation")
 
 
 if __name__ == "__main__":

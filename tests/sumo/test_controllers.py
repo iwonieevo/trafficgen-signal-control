@@ -8,12 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from trafficgen import find_sumo_program, generate_traffic
+from signalcontrol.sumo import find_sumo_program
 
 REPO_ROOT = Path(__file__).parents[2]
+GRID_NET = REPO_ROOT / "examples" / "nets" / "grid-2x2.net.xml"
 JUNCTIONS = ("A0", "A1", "B0", "B1")
 MIN_YELLOW_S = 3.0
-START, END = "2024-03-04T06:00", "2024-03-04T08:00"
 
 
 def run_script(name: str, *arguments: str) -> subprocess.CompletedProcess[str]:
@@ -23,22 +23,16 @@ def run_script(name: str, *arguments: str) -> subprocess.CompletedProcess[str]:
 
 
 @pytest.fixture
-def grid_run_dir(tmp_path, grid_config_path) -> Path:
-    """Two hours of generated traffic on a copy of the grid, with synthetic counts."""
-    run = generate_traffic(grid_config_path, START, END, tmp_path / "run", seed=3, scale=8.0)
-    return run.output_dir
-
-
-@pytest.fixture
-def tuned(tmp_path, grid_run_dir) -> Path:
-    """Programs tuned for the run, in the controllers of the copy of the grid."""
-    result = run_script("tune_fixed_time", str(grid_run_dir), "--name", "tuned")
+def tuned(tmp_path, grid_simulation) -> Path:
+    """Programs tuned for two hours of generated traffic on the grid."""
+    output = tmp_path / "controllers" / "tuned"
+    result = run_script("tune_fixed_time", str(grid_simulation), "--output-dir", str(output))
     assert result.returncode == 0, result.stderr
-    return tmp_path / "grid-2x2" / "controllers" / "tuned" / "programs.add.xml"
+    return output / "programs.add.xml"
 
 
-def test_tuned_programs_keep_the_phases_of_the_network(tmp_path, tuned):
-    network = ET.parse(tmp_path / "grid-2x2" / "grid.net.xml").getroot()
+def test_tuned_programs_keep_the_phases_of_the_network(tuned):
+    network = ET.parse(GRID_NET).getroot()
     states_in_network = {
         program.attrib["id"]: [phase.attrib["state"] for phase in program.iter("phase")]
         for program in network.iter("tlLogic")
@@ -66,11 +60,11 @@ def test_tuned_programs_keep_the_phases_of_the_network(tmp_path, tuned):
     # The junctions next to the busy one start later, so its vehicles arrive on green.
     assert any(float(program.attrib["offset"]) > 0 for program in programs)
 
-    info = json.loads((tuned.parent / "tuning.json").read_text())
-    assert info["cycle_s"] == next(iter(cycles))
+    record = json.loads((tuned.parent / "controller.json").read_text())
+    assert record["made_by"]["cycle_s"] == next(iter(cycles))
 
 
-def test_tuned_programs_are_active_and_run_without_teleports(tmp_path, grid_run_dir, tuned):
+def test_tuned_programs_are_active_and_run_without_teleports(tmp_path, grid_simulation, tuned):
     saved = {junction: tmp_path / f"{junction}.xml" for junction in JUNCTIONS}
     events = tmp_path / "save.add.xml"
     events.write_text(
@@ -84,7 +78,7 @@ def test_tuned_programs_are_active_and_run_without_teleports(tmp_path, grid_run_
     statistics = tmp_path / "statistics.xml"
     command = [
         find_sumo_program("sumo"),
-        "-c", str(grid_run_dir / "sumo" / "run.sumocfg"),
+        "-c", str(grid_simulation),
         "--additional-files", f"{tuned},{events}",
         "--statistic-output", str(statistics),
         "--no-step-log",
@@ -98,8 +92,12 @@ def test_tuned_programs_are_active_and_run_without_teleports(tmp_path, grid_run_
     assert ET.parse(statistics).getroot().find("teleports").get("total") == "0"  # pyright: ignore[reportOptionalMemberAccess]
 
 
-def test_run_is_simulated_with_the_tuned_programs(grid_run_dir, tuned):
-    result = run_script("simulate", str(grid_run_dir), "--controller", "tuned")
+def test_generated_traffic_is_simulated_with_the_tuned_programs(tmp_path, grid_simulation, tuned):
+    controller = tuned.parent / "controller.json"
+    output = tmp_path / "sim"
+    arguments = ["--controller", str(controller), "--output-dir", str(output)]
+    result = run_script("simulate", str(grid_simulation), *arguments)
     assert result.returncode == 0, result.stderr
-    record = json.loads((grid_run_dir / "sim" / "tuned-seed1000" / "simulation.json").read_text())
+    record = json.loads((output / "simulation.json").read_text())
     assert record["controller"]["kind"] == "program"
+    assert record["controller"]["path"] == controller.resolve().as_posix()

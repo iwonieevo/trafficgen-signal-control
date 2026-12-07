@@ -1,7 +1,6 @@
 """Tests of the tuning of fixed-time signal programs, without SUMO."""
 
 import json
-import shutil
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -9,7 +8,7 @@ from types import ModuleType
 
 import pytest
 
-GRID_NET = Path(__file__).parents[2] / "scenarios" / "grid-2x2" / "grid.net.xml"
+GRID_NET = Path(__file__).parents[2] / "examples" / "nets" / "grid-2x2.net.xml"
 
 
 @pytest.fixture
@@ -45,23 +44,62 @@ def test_programs_are_read_with_the_approaches_of_every_green_phase(programs):
     ]
 
 
-def test_design_hour_is_the_busiest_hour(tuning, tmp_path):
-    path = tmp_path / "turn_flows.csv"
-    path.write_text(
-        "datetime,junction,from_road,to_road,preferred_share,share,vehicles_per_hour\n"
-        "2024-03-04 07:00:00,J1,left0A0,A0B0,0.7,0.7,70\n"
-        "2024-03-04 08:00:00,J1,left0A0,A0B0,0.7,0.7,140\n"
-        "2024-03-04 08:00:00,J1,left0A0,A0A1,0.3,0.3,60\n"
-        "2024-03-04 08:00:00,J1,bottom0A0,A0A1,1.0,1.0,50\n"
-    )
+def write_routes(path: Path, body: str) -> Path:
+    path.write_text(f"<routes>{body}</routes>")
+    return path
 
-    assert tuning.design_flows(path) == (
-        "2024-03-04 08:00:00",
-        {"bottom0A0": 50.0, "left0A0": 200.0},
+
+def test_design_flows_count_the_routes_by_hour_of_departure(tuning, tmp_path):
+    routes = write_routes(
+        tmp_path / "r.rou.xml",
+        '<route id="west" edges="left0A0 A0B0"/>'
+        '<vehicle id="a" depart="10"><route edges="bottom0A0 A0A1"/></vehicle>'
+        '<vehicle id="b" depart="3700" route="west"/>'
+        '<vehicle id="c" depart="3800" route="west"/>'
+        # Just after the last full hour, as jtrrouter can write it: an hour of one vehicle.
+        '<vehicle id="d" depart="7200.1" route="west"/>',
     )
-    assert tuning.design_flows(path, "2024-03-04 07:00:00")[1] == {"left0A0": 70.0}
-    with pytest.raises(ValueError, match="no hour"):
-        tuning.design_flows(path, "2024-03-04 09:00:00")
+    assert tuning.hourly_road_flows(routes) == {
+        0: {"bottom0A0": 1.0, "A0A1": 1.0},
+        1: {"left0A0": 2.0, "A0B0": 2.0},
+        2: {"left0A0": 1.0, "A0B0": 1.0},
+    }
+    assert tuning.design_flows(routes) == (1, {"left0A0": 2.0, "A0B0": 2.0})
+    assert tuning.design_flows(routes, 0) == (0, {"bottom0A0": 1.0, "A0A1": 1.0})
+    with pytest.raises(ValueError, match="no vehicles in hour 5"):
+        tuning.design_flows(routes, 5)
+
+
+def test_design_flows_of_traffic_shorter_than_an_hour_are_per_hour(tuning, tmp_path):
+    routes = write_routes(
+        tmp_path / "r.rou.xml",
+        '<route id="west" edges="left0A0"/>'
+        '<vehicle id="a" depart="0" route="west"/><vehicle id="b" depart="600" route="west"/>',
+    )
+    assert tuning.hourly_road_flows(routes) == {0: {"left0A0": pytest.approx(12.0)}}
+
+
+def test_design_flows_take_the_expected_number_of_flows(tuning, tmp_path):
+    routes = write_routes(
+        tmp_path / "r.rou.xml",
+        '<route id="west" edges="left0A0"/>'
+        '<flow id="a" route="west" begin="0" end="7200" vehsPerHour="300"/>'
+        '<flow id="b" route="west" begin="0" end="3600" period="exp(0.01)"/>'
+        '<flow id="c" route="west" begin="0" end="3600" period="12"/>'
+        '<flow id="d" route="west" begin="3600" end="7200" number="60"/>',
+    )
+    assert tuning.hourly_road_flows(routes) == {
+        0: {"left0A0": pytest.approx(300 + 36 + 300)},
+        1: {"left0A0": pytest.approx(300 + 60)},
+    }
+
+
+def test_design_flows_need_routes(tuning, tmp_path):
+    routes = write_routes(
+        tmp_path / "r.rou.xml", '<flow id="f" from="left0A0" to="A0B0" begin="0" end="60"/>'
+    )
+    with pytest.raises(ValueError, match="flow 'f' has no route"):
+        tuning.hourly_road_flows(routes)
 
 
 def test_flow_ratio_of_a_phase_is_that_of_its_busiest_approach(tuning, programs):
@@ -116,37 +154,39 @@ def test_all_junctions_get_the_cycle_of_the_busiest_one(tuning, programs):
     assert greens(tuned[3]) == [32, 32]
 
 
-def test_script_writes_programs_for_a_run(tuning, monkeypatch, tmp_path, capsys):
-    # A copy of the network, so the controller is written to tmp_path/controllers/.
-    net_file = tmp_path / "grid.net.xml"
-    shutil.copy(GRID_NET, net_file)
-    run = tmp_path / "run"
-    (run / "sumo").mkdir(parents=True)
-    (run / "flows").mkdir()
-    (run / "sumo" / "run.sumocfg").write_text(
-        f'<configuration><input><net-file value="{net_file.as_posix()}"/>'
+def test_script_writes_programs_and_controller_json(tuning, monkeypatch, tmp_path, capsys):
+    write_routes(
+        tmp_path / "routes.rou.xml",
+        '<route id="west" edges="left0A0 A0B0 B0right0"/>'
+        '<route id="south" edges="bottom0A0 A0A1 A1top0"/>'
+        '<flow id="w" route="west" begin="0" end="3600" vehsPerHour="600"/>'
+        '<flow id="s" route="south" begin="0" end="3600" vehsPerHour="300"/>',
+    )
+    config = tmp_path / "simulation.sumocfg"
+    config.write_text(
+        f'<configuration><input><net-file value="{GRID_NET.as_posix()}"/>'
         '<route-files value="routes.rou.xml"/></input></configuration>'
     )
-    (run / "flows" / "turn_flows.csv").write_text(
-        "datetime,junction,from_road,to_road,preferred_share,share,vehicles_per_hour\n"
-        "2024-03-04 08:00:00,J1,left0A0,A0B0,1.0,1.0,600\n"
-        "2024-03-04 08:00:00,J1,bottom0A0,A0A1,1.0,1.0,300\n"
-        "2024-03-04 08:00:00,J2,A0B0,B0right0,1.0,1.0,600\n"
-    )
-    arguments = [str(run), "--name", "test", "--no-offsets"]
+    output = tmp_path / "controllers" / "fixed-test"
+    arguments = [str(config), "--output-dir", str(output), "--no-offsets"]
     monkeypatch.setattr(sys, "argv", ["tune_fixed_time.py", *arguments])
 
     tuning.main()
 
-    assert "design hour 2024-03-04 08:00:00" in capsys.readouterr().out
-    output = tmp_path / "controllers" / "test" / "programs.add.xml"
-    info = json.loads((output.parent / "tuning.json").read_text())
-    assert info["design_hour"] == "2024-03-04 08:00:00"
-    assert info["offsets"] is False
-    logics = {logic.attrib["id"]: logic for logic in ET.parse(output).getroot().iter("tlLogic")}
+    assert "design hour 0" in capsys.readouterr().out
+    assert sorted(path.name for path in output.iterdir()) == ["controller.json", "programs.add.xml"]
+    record = json.loads((output / "controller.json").read_text())
+    assert record["kind"] == "program"
+    assert record["network"] == GRID_NET.resolve().as_posix()
+    assert record["traffic_lights"] == ["A0", "A1", "B0", "B1"]
+    assert record["made_by"]["simulation_config"] == config.resolve().as_posix()
+    assert record["made_by"]["design_hour"] == 0
+    assert record["made_by"]["offsets"] is False
+    programs = output / "programs.add.xml"
+    logics = {logic.attrib["id"]: logic for logic in ET.parse(programs).getroot().iter("tlLogic")}
     assert sorted(logics) == ["A0", "A1", "B0", "B1"]
     for logic in logics.values():
-        assert logic.attrib["programID"] == "test"
+        assert logic.attrib["programID"] == "fixed-test"
         assert logic.attrib["offset"] == "0"
     durations = {
         junction: [int(phase.attrib["duration"]) for phase in logic.iter("phase")]
@@ -159,7 +199,18 @@ def test_script_writes_programs_for_a_run(tuning, monkeypatch, tmp_path, capsys)
     assert durations["B0"][0] == 8
 
 
-def test_script_rejects_a_directory_that_is_not_a_run(tuning, monkeypatch, tmp_path):
-    monkeypatch.setattr(sys, "argv", ["tune_fixed_time.py", str(tmp_path), "--name", "test"])
-    with pytest.raises(SystemExit, match="Not a run of the traffic generator"):
+@pytest.mark.parametrize(
+    ("make", "message"),
+    [
+        (lambda tmp: tmp / "missing.sumocfg", "SUMO config not found"),
+        (lambda tmp: tmp, "is not a SUMO config|SUMO config not found"),
+    ],
+)
+def test_script_rejects_what_is_not_a_simulation_config(
+    tuning, monkeypatch, tmp_path, make, message
+):
+    arguments = [str(make(tmp_path)), "--output-dir", str(tmp_path / "out")]
+    monkeypatch.setattr(sys, "argv", ["tune_fixed_time.py", *arguments])
+    with pytest.raises(SystemExit, match=message):
         tuning.main()
+    assert not (tmp_path / "out").exists()

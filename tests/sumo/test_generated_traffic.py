@@ -1,4 +1,4 @@
-"""Generated traffic in the real SUMO simulator: routes, a whole run and its accuracy.
+"""Generated traffic in the real SUMO simulator: routes, the output of a step and accuracy.
 
 Accuracy is measured as the vehicles that enter each junction in each hour of the
 simulation, compared with the requested junction counts.
@@ -14,28 +14,32 @@ import pandas as pd
 import pytest
 
 from trafficgen import (
-    GeneratedTraffic,
+    GeneratedFlows,
     find_sumo_program,
-    generate_traffic,
-    load_network_config,
-    traffic_from_counts,
+    generate_counts,
+    generate_flows,
+    load_flows_config,
 )
 
 REPO_ROOT = Path(__file__).parents[2]
+FLOWS_CONFIGS = REPO_ROOT / "examples" / "traffic_generator_configs" / "flows"
+GRID = FLOWS_CONFIGS / "grid-2x2.toml"
+SINGLE = FLOWS_CONFIGS / "single-intersection.toml"
 START, END = "2024-03-04T06:00", "2024-03-04T10:00"
 
 
-def simulate(run: GeneratedTraffic, directory: Path) -> tuple[pd.DataFrame, dict[str, int]]:
-    """Run SUMO on a generated run and count the vehicles entering each junction per hour.
+def simulate(run: GeneratedFlows, directory: Path) -> tuple[pd.DataFrame, dict[str, int]]:
+    """Run SUMO on generated traffic and count the vehicles entering each junction per hour.
 
     Args:
-        run: The generated run.
+        run: The generated flows, written to an output directory.
         directory: Directory for the measurement files.
 
     Returns:
-        Vehicles per hour and junction, in the shape of the counts, and the vehicle and
-        teleport statistics of SUMO.
+        Vehicles per hour and junction, in the shape of the requested counts, and the
+        vehicle and teleport statistics of SUMO.
     """
+    assert run.config_file is not None
     edge_data = directory / "edge_data.xml"
     additional = directory / "measure.add.xml"
     additional.write_text(
@@ -45,7 +49,7 @@ def simulate(run: GeneratedTraffic, directory: Path) -> tuple[pd.DataFrame, dict
     statistics_file = directory / "statistics.xml"
     command = [
         find_sumo_program("sumo"),
-        "-c", str(run.sumo.config_file),
+        "-c", str(run.config_file),
         "--additional-files", str(additional),
         "--statistic-output", str(statistics_file),
         "--no-step-log",
@@ -60,6 +64,7 @@ def simulate(run: GeneratedTraffic, directory: Path) -> tuple[pd.DataFrame, dict
     }
     numbers["teleports"] = int(statistics.find("teleports").get("total", "0"))  # pyright: ignore[reportOptionalMemberAccess]
 
+    counts = requested(run)
     junction_of_road = run.flows.roads.set_index("road")["to_junction"].dropna()
     rows = [
         (float(interval.get("begin", "0")), edge.get("id"), int(edge.get("left", "0")))
@@ -72,9 +77,17 @@ def simulate(run: GeneratedTraffic, directory: Path) -> tuple[pd.DataFrame, dict
     simulated = table.pivot_table(
         index="begin", columns="junction", values="vehicles", aggfunc="sum"
     )
-    simulated.index = run.counts.index[0] + pd.to_timedelta(simulated.index, unit="s")
-    simulated = simulated.reindex(index=run.counts.index, columns=run.counts.columns)
+    simulated.index = counts.index[0] + pd.to_timedelta(simulated.index, unit="s")
+    simulated = simulated.reindex(index=counts.index, columns=counts.columns)
     return simulated.fillna(0), numbers
+
+
+def requested(run: GeneratedFlows) -> pd.DataFrame:
+    """The requested counts of every junction and hour."""
+    balance = run.flows.junction_balance
+    table = balance.pivot(index="datetime", columns="junction", values="requested")
+    table.columns.name = None
+    return table
 
 
 def vehicles(route_file: Path) -> list[tuple[str, str, str]]:
@@ -85,65 +98,97 @@ def vehicles(route_file: Path) -> list[tuple[str, str, str]]:
     ]
 
 
-def with_uniform_departures(config_path: Path) -> Path:
-    config_path.write_text(config_path.read_text().replace('"poisson"', '"uniform"'))
-    return config_path
+@pytest.fixture
+def grid_counts(tmp_path, counts_config) -> Path:
+    """Four hours of counts for J1 to J4, from synthetic data."""
+    output = tmp_path / "counts"
+    generate_counts(counts_config, START, END, seed=7, output_dir=output)
+    return output / "counts.csv"
 
 
 @pytest.fixture
-def grid_run(tmp_path, grid_config_path) -> GeneratedTraffic:
+def grid_run(tmp_path, grid_counts) -> GeneratedFlows:
     """Four hours of generated traffic on the grid, with random departures."""
-    return generate_traffic(grid_config_path, START, END, tmp_path / "run", seed=7)
+    return generate_flows(GRID, grid_counts, seed=7, output_dir=tmp_path / "run")
 
 
-def test_run_writes_counts_flows_and_sumo_input(grid_run):
+def test_flows_write_a_sumo_config_with_routes_and_a_record(grid_run, grid_counts):
     directory = grid_run.output_dir
-    assert (directory / "counts.csv").is_file()
-    assert len(list((directory / "flows").glob("*.csv"))) == 5
-    for path in (grid_run.sumo.route_file, grid_run.sumo.config_file):
-        assert path.is_file()
-    assert grid_run.sumo.end_s == 4 * 3600
-    run_info = json.loads((directory / "run.json").read_text())
-    assert run_info["seed"] == 7
-    assert run_info["vehicles"] == grid_run.sumo.vehicles > 0
+    assert directory is not None
+    assert sorted(path.name for path in directory.iterdir()) == [
+        "flows.json",
+        "generation",
+        "routes.rou.xml",
+        "simulation.sumocfg",
+    ]
+    assert len(list((directory / "generation" / "flows").glob("*.csv"))) == 5
+    assert sorted(path.name for path in (directory / "generation" / "jtrrouter").iterdir()) == [
+        "entry_flows.xml",
+        "turn_ratios.xml",
+    ]
+    assert grid_run.config_file is not None
+    root = ET.parse(grid_run.config_file).getroot()
+    inputs = {option.tag: option.get("value") for option in root[0]}
+    assert inputs["route-files"] == "routes.rou.xml"
+    assert not Path(inputs["net-file"] or "").is_absolute()
+    assert "generated on" not in (directory / "routes.rou.xml").read_text()
+
+    record = json.loads((directory / "flows.json").read_text())
+    assert record["config"] == GRID.resolve().as_posix()
+    assert record["network"] == load_flows_config(GRID).net_file.as_posix()
+    assert record["counts"] == grid_counts.resolve().as_posix()
+    assert (record["start"], record["end"]) == ("2024-03-04 06:00:00", "2024-03-04 10:00:00")
+    assert (record["seed"], record["departures"]) == (7, "poisson")
+    assert record["vehicles"] == grid_run.vehicles > 0
 
 
-def test_every_route_goes_from_an_entry_to_an_exit_over_connected_roads(grid_run, grid_config_path):
-    network = load_network_config(grid_config_path)
+def test_flows_without_an_output_dir_write_nothing(tmp_path, grid_counts):
+    run = generate_flows(GRID, grid_counts, seed=7)
+    assert run.output_dir is None and run.config_file is None
+    assert run.vehicles > 0
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["counts", "counts.toml", "data.csv"]
+
+
+def test_every_route_goes_from_an_entry_to_an_exit_over_connected_roads(grid_run):
+    assert grid_run.output_dir is not None
+    network = load_flows_config(GRID).network
     kinds = {road.id: road.kind for road in network.roads}
     turns = {(turn.from_road, turn.to_road) for turn in network.turns}
 
-    for vehicle_id, depart, route in vehicles(grid_run.sumo.route_file):
+    for vehicle_id, depart, route in vehicles(grid_run.output_dir / "routes.rou.xml"):
         edges = route.split()
         assert kinds[edges[0]] == "entry", vehicle_id
         assert kinds[edges[-1]] == "exit", vehicle_id
         assert all((a, b) in turns for a, b in zip(edges, edges[1:], strict=False)), vehicle_id
-        assert 0 <= float(depart) < grid_run.sumo.end_s
+        assert 0 <= float(depart) < 4 * 3600
 
 
-def test_same_seed_gives_the_same_vehicles(tmp_path, grid_config_path, grid_run):
-    again = generate_traffic(grid_config_path, START, END, tmp_path / "again", seed=7)
-    other = generate_traffic(grid_config_path, START, END, tmp_path / "other", seed=8)
-    assert vehicles(again.sumo.route_file) == vehicles(grid_run.sumo.route_file)
-    assert vehicles(other.sumo.route_file) != vehicles(grid_run.sumo.route_file)
+def test_same_seed_gives_the_same_vehicles(tmp_path, grid_counts, grid_run):
+    assert grid_run.output_dir is not None
+    again = generate_flows(GRID, grid_counts, seed=7, output_dir=tmp_path / "again")
+    generate_flows(GRID, grid_counts, seed=8, output_dir=tmp_path / "other")
+    routes = vehicles(grid_run.output_dir / "routes.rou.xml")
+    assert vehicles(tmp_path / "again" / "routes.rou.xml") == routes
+    assert vehicles(tmp_path / "other" / "routes.rou.xml") != routes
+    assert again.vehicles == grid_run.vehicles
 
 
-def test_generated_run_runs_in_sumo(tmp_path, grid_run):
+def test_generated_traffic_runs_in_sumo(tmp_path, grid_run):
     simulated, numbers = simulate(grid_run, tmp_path)
+    counts = requested(grid_run)
 
-    assert numbers["vehicles_loaded"] == grid_run.sumo.vehicles
-    assert numbers["vehicles_inserted"] == grid_run.sumo.vehicles
+    assert numbers["vehicles_loaded"] == grid_run.vehicles
+    assert numbers["vehicles_inserted"] == grid_run.vehicles
     assert numbers["vehicles_running"] == numbers["vehicles_waiting"] == 0
     assert numbers["teleports"] == 0
     # Random departures and turns on a few hours: totals follow the counts, but not exactly.
-    total_ratio = simulated.to_numpy().sum() / grid_run.counts.to_numpy().sum()
+    total_ratio = simulated.to_numpy().sum() / counts.to_numpy().sum()
     assert 0.9 <= total_ratio <= 1.1
-    ratio = simulated.sum() / grid_run.counts.sum()
+    ratio = simulated.sum() / counts.sum()
     assert ratio.between(0.7, 1.3).all(), ratio
 
 
-def test_simulated_junction_traffic_matches_different_counts(tmp_path, grid_config_path):
-    config = with_uniform_departures(grid_config_path)
+def test_simulated_junction_traffic_matches_different_counts(tmp_path):
     hours = pd.date_range(START, periods=6, freq="h", name="datetime")
     counts = pd.DataFrame(
         {
@@ -155,7 +200,8 @@ def test_simulated_junction_traffic_matches_different_counts(tmp_path, grid_conf
         index=hours,
         dtype=float,
     )
-    run = traffic_from_counts(config, counts, tmp_path / "run", seed=1)
+    run = generate_flows(GRID, counts, seed=1, departures="uniform", output_dir=tmp_path / "run")
+    assert run.record["counts"] is None
     assert len(run.flows.adjusted_hours) > 0
     simulated, numbers = simulate(run, tmp_path)
 
@@ -166,45 +212,45 @@ def test_simulated_junction_traffic_matches_different_counts(tmp_path, grid_conf
     assert ((hourly_ratio >= 0.8) & (hourly_ratio <= 1.2)).to_numpy().all(), hourly_ratio
 
 
-def test_single_intersection_gets_every_requested_vehicle(tmp_path, scenario_config):
-    config = with_uniform_departures(scenario_config("single-intersection"))
-    run = generate_traffic(config, START, END, tmp_path / "run", seed=3, scale=3.0)
+def test_single_intersection_gets_every_requested_vehicle(tmp_path, counts_config):
+    counts = generate_counts(counts_config, START, END, seed=3, scale=3.0).counts
+    run = generate_flows(SINGLE, counts, seed=3, departures="uniform", output_dir=tmp_path / "run")
     simulated, numbers = simulate(run, tmp_path)
 
     assert numbers["teleports"] == 0
     # Every vehicle passes the junction once. Only the rounding to whole vehicles per entry
     # road, and vehicles crossing an hour boundary on the way, make a difference.
-    assert abs(simulated["J1"].sum() - run.counts["J1"].sum()) <= 4
-    assert (simulated["J1"] - run.counts["J1"]).abs().max() <= 3
+    assert abs(simulated["J1"].sum() - counts["J1"].sum()) <= 4
+    assert (simulated["J1"] - counts["J1"]).abs().max() <= 3
 
 
-def test_scripts_generate_and_run_traffic(tmp_path, grid_config_path):
-    output_dir = tmp_path / "run"
-    generate = [
-        sys.executable, str(REPO_ROOT / "scripts" / "generate_traffic.py"),
-        "--config", str(grid_config_path),
-        "--start", START, "--end", END,
-        "--seed", "5",
-        "--output-dir", str(output_dir),
+def run_script(name: str, *arguments: str) -> subprocess.CompletedProcess[str]:
+    command = [sys.executable, str(REPO_ROOT / "scripts" / f"{name}.py"), *arguments]
+    return subprocess.run(command, capture_output=True, text=True, check=False)
+
+
+def test_scripts_generate_counts_then_flows_then_simulate(tmp_path, counts_config):
+    result = run_script(
+        "generate_counts", str(counts_config), "--start", START, "--end", END,
+        "--seed", "5", "--output-dir", str(tmp_path / "counts"),
+    )  # fmt: skip
+    assert result.returncode == 0, result.stderr
+
+    flows = [
+        str(GRID), "--counts", str(tmp_path / "counts" / "counts.csv"), "--seed", "5",
+        "--departures", "uniform",
     ]  # fmt: skip
-    result = subprocess.run(generate, capture_output=True, text=True, check=False)
+    result = run_script("generate_flows", *flows)
     assert result.returncode == 0, result.stderr
-    assert "simulate it with: uv run python scripts/simulate.py" in result.stdout
+    assert "not saved" in result.stdout
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["counts", "counts.toml", "data.csv"]
 
-    from_counts = [
-        sys.executable, str(REPO_ROOT / "scripts" / "generate_traffic.py"),
-        "--config", str(grid_config_path),
-        "--counts", str(output_dir / "counts.csv"),
-        "--seed", "5",
-        "--output-dir", str(tmp_path / "from_counts"),
-    ]  # fmt: skip
-    result = subprocess.run(from_counts, capture_output=True, text=True, check=False)
+    result = run_script("generate_flows", *flows, "--output-dir", str(tmp_path / "run"))
     assert result.returncode == 0, result.stderr
-    assert vehicles(tmp_path / "from_counts" / "sumo" / "routes.rou.xml") == vehicles(
-        output_dir / "sumo" / "routes.rou.xml"
-    )
+    config = tmp_path / "run" / "simulation.sumocfg"
+    assert "saved to" in result.stdout
+    assert json.loads((tmp_path / "run" / "flows.json").read_text())["departures"] == "uniform"
 
-    simulate = [sys.executable, str(REPO_ROOT / "scripts" / "simulate.py"), str(output_dir)]
-    result = subprocess.run(simulate, capture_output=True, text=True, check=False)
+    result = run_script("simulate", str(config), "--output-dir", str(tmp_path / "sim"))
     assert result.returncode == 0, result.stderr
-    assert (output_dir / "sim" / "network-seed1000" / "simulation.json").is_file()
+    assert (tmp_path / "sim" / "simulation.json").is_file()

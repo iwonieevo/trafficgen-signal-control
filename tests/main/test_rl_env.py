@@ -1,4 +1,4 @@
-"""Tests of the signal control environment that do not start SUMO."""
+"""Tests of simulation configs, SUMO helpers and environment settings that do not start SUMO."""
 
 import os
 import sys
@@ -7,15 +7,18 @@ from types import SimpleNamespace
 
 import pytest
 
-from trafficgen.rl.env import (
-    EnvSettings,
-    count_traffic_lights,
+from signalcontrol.rl.env import EnvSettings
+from signalcontrol.sumo import (
     last_departure,
-    scenario_files,
+    prepare_output_dir,
+    read_simulation_config,
     set_sumo_home,
+    traffic_lights,
 )
 
-SCENARIOS_DIR = Path(__file__).parents[2] / "scenarios"
+EXAMPLES_DIR = Path(__file__).parents[2] / "examples"
+MANUAL = EXAMPLES_DIR / "simulation_configs" / "single-intersection-manual"
+SIMULATION_CONFIGS = sorted(EXAMPLES_DIR.glob("simulation_configs/*/simulation.sumocfg"))
 
 
 def write(path: Path, text: str) -> Path:
@@ -23,14 +26,25 @@ def write(path: Path, text: str) -> Path:
     return path
 
 
-def test_scenario_files_reads_the_inputs():
-    files = scenario_files(SCENARIOS_DIR / "single-intersection" / "intersection.sumocfg")
-    expected = SCENARIOS_DIR.resolve() / "single-intersection" / "intersection.net.xml"
-    assert files.net_file == expected
-    assert files.route_file.name == "intersection.rou.xml"
+def test_simulation_config_is_read_with_absolute_paths(monkeypatch):
+    monkeypatch.chdir(EXAMPLES_DIR)
+    files = read_simulation_config(
+        "simulation_configs/single-intersection-manual/simulation.sumocfg"
+    )
+    assert files.config_file == (MANUAL / "simulation.sumocfg").resolve()
+    assert files.net_file == (EXAMPLES_DIR / "nets" / "single-intersection.net.xml").resolve()
+    assert files.route_file == (MANUAL / "routes.rou.xml").resolve()
+    assert files.name == "single-intersection-manual"
 
 
-def test_scenario_files_requires_one_route_file(tmp_path):
+@pytest.mark.parametrize("path", SIMULATION_CONFIGS, ids=lambda path: path.parent.name)
+def test_example_simulation_configs_are_valid(path):
+    files = read_simulation_config(path)
+    assert traffic_lights(files.net_file)
+    assert last_departure(files.route_file) > 0
+
+
+def test_simulation_config_requires_one_route_file(tmp_path):
     write(tmp_path / "a.net.xml", "<net/>")
     config = write(
         tmp_path / "a.sumocfg",
@@ -38,21 +52,31 @@ def test_scenario_files_requires_one_route_file(tmp_path):
         '<route-files value="x.rou.xml, y.rou.xml"/></input></configuration>',
     )
     with pytest.raises(ValueError, match="exactly one route-files, found 2"):
-        scenario_files(config)
+        read_simulation_config(config)
 
 
-def test_scenario_files_reports_a_missing_file(tmp_path):
-    config = write(
-        tmp_path / "a.sumocfg",
-        '<configuration><input><net-file value="a.net.xml"/>'
-        '<route-files value="a.rou.xml"/></input></configuration>',
-    )
-    with pytest.raises(ValueError, match="missing file: a.net.xml"):
-        scenario_files(config)
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        (None, "SUMO config not found"),
+        ("not xml", "is not a SUMO config"),
+        (
+            '<configuration><input><net-file value="a.net.xml"/>'
+            '<route-files value="a.rou.xml"/></input></configuration>',
+            "names a missing net-file",
+        ),
+    ],
+)
+def test_simulation_config_reports_what_is_wrong(tmp_path, text, message):
+    config = tmp_path / "a.sumocfg"
+    if text is not None:
+        write(config, text)
+    with pytest.raises(ValueError, match=message):
+        read_simulation_config(config)
 
 
-def test_last_departure_of_the_scenario():
-    assert last_departure(SCENARIOS_DIR / "single-intersection" / "intersection.rou.xml") == 600
+def test_last_departure_of_the_manual_example():
+    assert last_departure(MANUAL / "routes.rou.xml") == 600
 
 
 def test_last_departure_covers_vehicles_trips_and_flows(tmp_path):
@@ -72,6 +96,24 @@ def test_last_departure_requires_vehicles(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("net", "lights"),
+    [("single-intersection.net.xml", ["J0"]), ("grid-2x2.net.xml", ["A0", "A1", "B0", "B1"])],
+)
+def test_traffic_lights(net, lights):
+    assert traffic_lights(EXAMPLES_DIR / "nets" / net) == lights
+
+
+def test_output_dir_must_be_new_empty_or_of_the_same_kind(tmp_path):
+    assert prepare_output_dir(tmp_path / "new", "controller.json") == (tmp_path / "new").resolve()
+    write(tmp_path / "new" / "controller.json", "{}")
+    assert prepare_output_dir(tmp_path / "new", "controller.json").is_dir()
+    with pytest.raises(ValueError, match="holds no simulation.json"):
+        prepare_output_dir(tmp_path / "new", "simulation.json")
+    with pytest.raises(ValueError, match="is a file"):
+        prepare_output_dir(tmp_path / "new" / "controller.json", "controller.json")
+
+
+@pytest.mark.parametrize(
     ("options", "message"),
     [
         ({"num_seconds": 0}, "num_seconds"),
@@ -84,6 +126,11 @@ def test_last_departure_requires_vehicles(tmp_path):
 def test_settings_reject_invalid_values(options, message):
     with pytest.raises(ValueError, match=message):
         EnvSettings(**options)
+
+
+def test_settings_require_existing_additional_files(tmp_path):
+    with pytest.raises(ValueError, match="additional file not found"):
+        EnvSettings(additional_files=(tmp_path / "tls.fixed.add.xml",))
 
 
 def test_set_sumo_home_keeps_an_existing_value(monkeypatch):
@@ -105,20 +152,3 @@ def test_set_sumo_home_reports_a_missing_installation(monkeypatch):
     monkeypatch.setitem(sys.modules, "sumo", None)
     with pytest.raises(RuntimeError, match="SUMO not found"):
         set_sumo_home()
-
-
-@pytest.mark.parametrize(
-    ("scenario", "lights"),
-    [("hello-world/hello.net.xml", 0), ("single-intersection/intersection.net.xml", 1)],
-)
-def test_count_traffic_lights(scenario, lights):
-    assert count_traffic_lights(SCENARIOS_DIR / scenario) == lights
-
-
-def test_count_traffic_lights_of_the_grid():
-    assert count_traffic_lights(SCENARIOS_DIR / "grid-2x2" / "grid.net.xml") == 4
-
-
-def test_settings_require_existing_additional_files(tmp_path):
-    with pytest.raises(ValueError, match="additional file not found"):
-        EnvSettings(additional_files=(tmp_path / "tls.fixed.add.xml",))

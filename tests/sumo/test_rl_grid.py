@@ -7,11 +7,15 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from trafficgen.rl import EnvSettings, MultiSignalControlEnv, make_env, run_episode, scenario_files
-from trafficgen.rl.multi_agent import SharedPolicyVecEnv
-from trafficgen.rl.training import load_agent, train_agent
+from signalcontrol.rl import EnvSettings, MultiSignalControlEnv, make_env, run_episode
+from signalcontrol.rl.multi_agent import SharedPolicyVecEnv
+from signalcontrol.rl.training import load_agent, train_agent
+from signalcontrol.sumo import read_simulation_config
 
-GRID = scenario_files(Path(__file__).parents[2] / "scenarios" / "grid-2x2" / "grid.sumocfg")
+GRID = read_simulation_config(
+    Path(__file__).parents[2] / "examples" / "simulation_configs" / "grid-2x2-manual"
+    / "simulation.sumocfg"
+)  # fmt: skip
 SHORT = EnvSettings(num_seconds=120)
 LIGHTS = ["A0", "A1", "B0", "B1"]
 
@@ -70,12 +74,12 @@ def test_fixed_time_runs_every_light_on_its_program():
 
 
 def test_shared_policy_is_trained_saved_and_loaded(tmp_path, caplog):
-    caplog.set_level(logging.INFO, logger="trafficgen.rl.training")
+    caplog.set_level(logging.INFO, logger="signalcontrol.rl.training")
     model_file = train_agent(
         "ppo", make_env(GRID, SHORT), 192, tmp_path, 0, {"n_steps": 24, "batch_size": 32}
     )
-    info = json.loads((tmp_path / "training.json").read_text())
-    assert info["traffic_lights"] == LIGHTS
+    record = json.loads((tmp_path / "controller.json").read_text())
+    assert record["traffic_lights"] == LIGHTS
     # One monitor row per light and episode: 192 decisions are two episodes of four lights.
     assert len((tmp_path / "monitor.csv").read_text().splitlines()) == 2 + 8
     # The progress of every episode shows the traffic of the whole network.
@@ -83,7 +87,7 @@ def test_shared_policy_is_trained_saved_and_loaded(tmp_path, caplog):
     assert len(episodes) == 2
     assert all(" s " in line for line in episodes)
 
-    _, policy = load_agent(model_file)
+    _, policy = load_agent(model_file, "ppo")
     environment = make_env(GRID, SHORT)
     try:
         first = run_episode(environment, policy, seed=1)

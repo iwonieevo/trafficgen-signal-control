@@ -2,11 +2,10 @@
 
 import math
 
-import pandas as pd
 import pytest
 
-from trafficgen.rl.evaluation import read_tripinfo, summarize
-from trafficgen.rl.training import load_agent, train_agent
+from signalcontrol.rl.evaluation import read_tripinfo
+from signalcontrol.rl.training import load_agent, train_agent
 
 
 def test_read_tripinfo_averages_the_trips(tmp_path):
@@ -38,22 +37,6 @@ def test_read_tripinfo_without_trips(tmp_path):
     assert math.isnan(summary["waiting_time_s"])
 
 
-def test_summarize_keeps_the_order_of_the_controllers():
-    measures = {"vehicles": 10, "unfinished": 0, "time_loss_s": 1, "travel_time_s": 1}
-    results = pd.DataFrame(
-        [
-            {"controller": "fixed", "waiting_time_s": 10.0, "depart_delay_s": 0, **measures},
-            {"controller": "fixed", "waiting_time_s": 20.0, "depart_delay_s": 0, **measures},
-            {"controller": "dqn", "waiting_time_s": 5.0, "depart_delay_s": 0, **measures},
-        ]
-    ).assign(reward=0.0)
-    summary = summarize(results)
-    assert list(summary.index) == ["fixed", "dqn"]
-    assert summary.loc["fixed", "waiting_time_s"] == 15.0
-    assert summary.loc["fixed", "episodes"] == 2
-    assert summary.loc["fixed", "waiting_time_s_std"] == pytest.approx(7.0711, abs=1e-4)
-
-
 @pytest.mark.parametrize(
     ("algorithm", "timesteps", "message"),
     [("a2c", 10, "unknown algorithm 'a2c'"), ("dqn", 0, "total_timesteps")],
@@ -63,6 +46,9 @@ def test_train_agent_rejects_invalid_arguments(tmp_path, algorithm, timesteps, m
         train_agent(algorithm, None, timesteps, tmp_path)  # pyright: ignore[reportArgumentType]
 
 
-def test_load_agent_reports_a_missing_model(tmp_path):
+def test_load_agent_reports_a_missing_model_and_an_unknown_algorithm(tmp_path):
     with pytest.raises(FileNotFoundError, match="no trained agent"):
-        load_agent(tmp_path)
+        load_agent(tmp_path / "model.zip", "dqn")
+    (tmp_path / "model.zip").write_bytes(b"")
+    with pytest.raises(ValueError, match="unknown algorithm 'a2c'"):
+        load_agent(tmp_path / "model.zip", "a2c")

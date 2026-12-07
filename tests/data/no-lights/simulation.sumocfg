@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<!-- A straight road without traffic lights, for the plain SUMO path of the simulation. -->
+<configuration>
+    <input>
+        <net-file value="plain.net.xml"/>
+        <route-files value="routes.rou.xml"/>
+    </input>
+</configuration>

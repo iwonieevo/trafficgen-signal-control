@@ -1,8 +1,8 @@
-"""Durations for messages."""
+"""Paths and durations for messages."""
 
 import pytest
 
-from trafficgen.timeutils import format_duration
+from signalcontrol.messages import format_duration
 
 
 @pytest.mark.parametrize(

@@ -1,4 +1,4 @@
-"""Run the scenarios in the real SUMO simulator. These tests need SUMO installed."""
+"""Run every example simulation config in the real SUMO simulator. Needs SUMO installed."""
 
 import subprocess
 import sys
@@ -7,17 +7,22 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).parents[2]
-SCENARIOS_DIR = REPO_ROOT / "scenarios"
-SCENARIOS = sorted(path.name for path in SCENARIOS_DIR.iterdir() if path.is_dir())
+SIMULATION_CONFIGS = sorted(
+    (REPO_ROOT / "examples" / "simulation_configs").glob("*/simulation.sumocfg")
+)
 
 
-@pytest.mark.parametrize("scenario", SCENARIOS)
-def test_scenario_runs_in_sumo(scenario):
+def test_examples_exist():
+    assert len(SIMULATION_CONFIGS) >= 4
+
+
+@pytest.mark.parametrize("config", SIMULATION_CONFIGS, ids=lambda path: path.parent.name)
+def test_example_runs_in_sumo(config):
     result = subprocess.run(
-        [sys.executable, str(REPO_ROOT / "scripts" / "simulate.py"), scenario],
+        [sys.executable, str(REPO_ROOT / "scripts" / "simulate.py"), str(config)],
         capture_output=True,
         text=True,
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    assert "not stored" in result.stdout
+    assert "not saved" in result.stdout

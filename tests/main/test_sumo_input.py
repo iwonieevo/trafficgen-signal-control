@@ -1,4 +1,4 @@
-"""Tests of the SUMO input files and their config, without running SUMO."""
+"""Tests of the SUMO input files, the pipeline and output directories, without running SUMO."""
 
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -10,15 +10,20 @@ import pytest
 from trafficgen import (
     FlowSolver,
     fit_count_models,
-    generate_traffic,
+    generate_counts,
+    generate_flows,
     load_counts_config,
-    load_network_config,
-    load_sumo_config,
+    load_flows_config,
     sample_junctions,
-    traffic_from_counts,
+    write_sumo_input,
 )
-from trafficgen.simulation.files import write_entry_flows, write_sumo_config, write_turn_ratios
+from trafficgen.pipeline import prepare_output_dir
+from trafficgen.routes.feed import check_through_shares
+from trafficgen.routes.files import write_entry_flows, write_sumo_config, write_turn_ratios
 
+GRID_FLOWS_CONFIG = (
+    Path(__file__).parents[2] / "examples" / "traffic_generator_configs" / "flows" / "grid-2x2.toml"
+)
 START = pd.Timestamp("2024-03-04")
 
 
@@ -34,42 +39,6 @@ def entry_flows(vehicles_per_hour: dict[str, list[float]]) -> pd.DataFrame:
 
 def flow_elements(path: Path) -> list[dict[str, str]]:
     return [flow.attrib for flow in ET.parse(path).getroot().iter("flow")]
-
-
-POISSON = '[sumo]\ndepartures = "poisson"\n'
-
-
-def test_sumo_config_defaults_to_random_departures(grid_config_path):
-    grid_config_path.write_text(grid_config_path.read_text().replace(POISSON, ""))
-    config = load_sumo_config(grid_config_path)
-    assert config.net_file.name == "grid.net.xml"
-    assert config.net_file.is_absolute()
-    assert config.settings.departures == "poisson"
-
-
-def test_sumo_section_sets_the_departures(grid_config_path):
-    grid_config_path.write_text(grid_config_path.read_text().replace("poisson", "uniform"))
-    assert load_sumo_config(grid_config_path).settings.departures == "uniform"
-
-
-@pytest.mark.parametrize(
-    ("section", "message"),
-    [
-        ('[sumo]\ndepartures = "random"\n', "departures must be one of"),
-        ("[sumo]\nvehicle_types = 2\n", "unknown keys"),
-    ],
-)
-def test_invalid_sumo_section_fails(grid_config_path, section, message):
-    grid_config_path.write_text(grid_config_path.read_text().replace(POISSON, section))
-    with pytest.raises(ValueError, match=message):
-        load_sumo_config(grid_config_path)
-
-
-def test_sumo_input_needs_a_network_file(tmp_path):
-    path = tmp_path / "config.toml"
-    path.write_text('[[junctions]]\nid = "A"\n')
-    with pytest.raises(ValueError, match=r"needs the network file in a \[network\] section"):
-        load_sumo_config(path)
 
 
 def test_random_departures_have_the_rate_of_each_hour(tmp_path):
@@ -97,8 +66,8 @@ def test_uniform_departures_carry_fractions_over_to_the_next_hour(tmp_path):
     assert [key for key in numbers if key[0] == "other"] == [("other", "7200")]
 
 
-def test_turn_ratios_follow_the_used_shares_of_every_hour(tmp_path, grid_config_path):
-    network = load_network_config(grid_config_path)
+def test_turn_ratios_follow_the_used_shares_of_every_hour(tmp_path):
+    network = load_flows_config(GRID_FLOWS_CONFIG).network
     counts = pd.DataFrame(
         {"J1": [120.0, 80.0], "J2": [30.0, 60.0], "J3": [40.0, 20.0], "J4": [10.0, 30.0]},
         index=pd.date_range(START, periods=2, freq="h", name="datetime"),
@@ -124,41 +93,77 @@ def test_turn_ratios_follow_the_used_shares_of_every_hour(tmp_path, grid_config_
         np.testing.assert_allclose(per_road.to_numpy(), 1.0, atol=1e-6)
 
 
-def test_sumo_config_points_at_the_network_and_routes(tmp_path):
-    scenario = tmp_path / "scenario"
-    net_file = scenario / "net.net.xml"
-    route_file = scenario / "runs" / "one" / "sumo" / "routes.rou.xml"
-    route_file.parent.mkdir(parents=True)
-    net_file.touch()
-    route_file.touch()
-    config = route_file.parent / "run.sumocfg"
+def test_sumo_config_points_at_the_network_and_routes_relatively(tmp_path):
+    net_file = tmp_path / "examples" / "nets" / "net.net.xml"
+    route_file = tmp_path / "outputs" / "one" / "routes.rou.xml"
+    for path in (net_file, route_file):
+        path.parent.mkdir(parents=True)
+        path.touch()
+    config = route_file.parent / "simulation.sumocfg"
     write_sumo_config(config, net_file, route_file)
 
     inputs = {option.tag: option.get("value") for option in ET.parse(config).getroot()[0]}
-    assert inputs == {"net-file": "../../../net.net.xml", "route-files": "routes.rou.xml"}
+    assert inputs == {
+        "net-file": "../../examples/nets/net.net.xml",
+        "route-files": "routes.rou.xml",
+    }
     assert (config.parent / inputs["net-file"]).resolve() == net_file.resolve()
 
 
-def test_sampled_counts_are_met_by_the_network_flows(grid_config_path):
-    models = fit_count_models(load_counts_config(grid_config_path))
+def test_sampled_counts_are_met_by_the_network_flows(counts_config):
+    models = fit_count_models(load_counts_config(counts_config))
     counts = sample_junctions(models, "2024-03-04", "2024-03-06", seed=1)
     counts["J1"] *= 3  # Different counts per junction, so that shares must be adjusted.
-    flows = FlowSolver(load_network_config(grid_config_path)).solve(counts)
+    flows = FlowSolver(load_flows_config(GRID_FLOWS_CONFIG).network).solve(counts)
 
     achieved = flows.junction_balance.pivot(index="datetime", columns="junction", values="achieved")
     np.testing.assert_allclose(achieved[counts.columns].to_numpy(), counts.to_numpy(), atol=1e-6)
     assert flows.unbalanced_hours.empty
 
 
-def test_through_share_below_one_is_rejected_before_anything_is_generated(
-    tmp_path, grid_config_path
-):
-    grid_config_path.write_text(
-        grid_config_path.read_text() + '\n[[roads]]\nid = "A0B0"\nthrough_share = 0.9\n'
-    )
+def test_through_share_below_one_is_rejected():
+    check_through_shares({"A0B0": 1.0})
     with pytest.raises(ValueError, match=r"roads \['A0B0'\] have through_share < 1"):
-        generate_traffic(grid_config_path, "2024-03-04", "2024-03-05", tmp_path / "run")
-    counts = pd.DataFrame({"J1": [1.0]}, index=pd.DatetimeIndex([START], name="datetime"))
-    with pytest.raises(ValueError, match="through_share < 1"):
-        traffic_from_counts(grid_config_path, counts, tmp_path / "run")
-    assert not (tmp_path / "run").exists()
+        check_through_shares({"A0B0": 0.9, "A0A1": 1.0})
+
+
+def test_unknown_departures_are_rejected_before_anything_is_written(tmp_path, day_counts):
+    flows = FlowSolver(load_flows_config(GRID_FLOWS_CONFIG).network).solve(
+        pd.read_csv(day_counts, index_col="datetime", parse_dates=True)
+    )
+    with pytest.raises(ValueError, match="departures must be one of"):
+        write_sumo_input(flows, "net.net.xml", tmp_path / "out", 1, "random")  # pyright: ignore[reportArgumentType]
+    assert not (tmp_path / "out").exists()
+
+
+def test_output_dir_must_be_new_empty_or_of_the_same_step(tmp_path):
+    assert prepare_output_dir(None, "counts.json") is None
+    assert prepare_output_dir(tmp_path / "new" / "dir", "counts.json") == tmp_path / "new" / "dir"
+    assert (tmp_path / "new" / "dir").is_dir()
+    (tmp_path / "earlier").mkdir()
+    (tmp_path / "earlier" / "counts.json").write_text("{}")
+    (tmp_path / "earlier" / "counts.csv").write_text("")
+    assert prepare_output_dir(tmp_path / "earlier", "counts.json") == tmp_path / "earlier"
+    with pytest.raises(ValueError, match="not empty and holds no flows.json"):
+        prepare_output_dir(tmp_path / "earlier", "flows.json")
+    with pytest.raises(ValueError, match="is a file"):
+        prepare_output_dir(tmp_path / "earlier" / "counts.csv", "counts.json")
+
+
+def test_steps_check_the_output_dir_before_they_generate(tmp_path, counts_config, day_counts):
+    (tmp_path / "taken").mkdir()
+    (tmp_path / "taken" / "notes.txt").write_text("keep me")
+    with pytest.raises(ValueError, match="holds no counts.json"):
+        generate_counts(counts_config, "2024-03-04", "2024-03-05", output_dir=tmp_path / "taken")
+    with pytest.raises(ValueError, match="holds no flows.json"):
+        generate_flows(GRID_FLOWS_CONFIG, day_counts, output_dir=tmp_path / "taken")
+    assert sorted(path.name for path in (tmp_path / "taken").iterdir()) == ["notes.txt"]
+
+
+def test_generate_flows_rejects_counts_without_a_junction_or_a_file(tmp_path, day_counts):
+    counts = pd.read_csv(day_counts).drop(columns="J4")
+    counts.to_csv(tmp_path / "three.csv", index=False)
+    with pytest.raises(ValueError, match=r"no column for junctions \['J4'\]"):
+        generate_flows(GRID_FLOWS_CONFIG, tmp_path / "three.csv")
+    with pytest.raises(ValueError, match="counts file not found"):
+        generate_flows(GRID_FLOWS_CONFIG, tmp_path / "missing.csv")

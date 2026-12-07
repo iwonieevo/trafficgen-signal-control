@@ -73,7 +73,7 @@ DEFAULT_HYPERPARAMETERS: dict[str, dict[str, Any]] = {
 
 
 PROGRESS_FILE = "progress.csv"
-PROGRESS_COLUMNS = ("episode", "decisions", "waiting_time_s", "stopped", "elapsed_s")
+PROGRESS_COLUMNS = ("episode", "traffic", "decisions", "waiting_time_s", "stopped", "elapsed_s")
 
 
 class TrainingProgress(BaseCallback):
@@ -86,6 +86,8 @@ class TrainingProgress(BaseCallback):
 
     With a progress file, every episode is also written there as a row of
     ``PROGRESS_COLUMNS`` as soon as it ends, so a running training can be followed.
+    ``traffic`` is the name of the simulation config the episode drew, the directory of its
+    route file: traffic of different volume gives different waiting times.
     """
 
     HEADER = (
@@ -101,11 +103,13 @@ class TrainingProgress(BaseCallback):
         self._waiting: list[float] = []
         self._stopped: list[float] = []
         self._episode_start = 0
+        self._traffic = ""
         self._started = time.perf_counter()
 
     def _on_training_start(self) -> None:
         self._started = time.perf_counter()
         logger.info(self.HEADER)
+        self._traffic = self._current_traffic()
         if self.progress_file is not None:
             with self.progress_file.open("w", newline="") as file:
                 csv.writer(file).writerow(PROGRESS_COLUMNS)
@@ -131,12 +135,21 @@ class TrainingProgress(BaseCallback):
                 f"{format_duration(left):>11}"
             )
             if self.progress_file is not None:
-                row = (self.episodes, done, mean_waiting, mean_stopped, round(elapsed, 1))
+                row = (
+                    self.episodes, self._traffic, done, mean_waiting, mean_stopped,
+                    round(elapsed, 1),
+                )  # fmt: skip
                 with self.progress_file.open("a", newline="") as file:
                     csv.writer(file).writerow(row)
+            # The environment has already started the next episode.
+            self._traffic = self._current_traffic()
             self._waiting, self._stopped = [], []
             self._episode_start = self.num_timesteps
         return True
+
+    def _current_traffic(self) -> str:
+        """Name of the simulation config of the current episode."""
+        return Path(self.training_env.get_attr("route_file")[0]).parent.name
 
     def _on_training_end(self) -> None:
         if self.num_timesteps > self._episode_start:

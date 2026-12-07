@@ -179,6 +179,7 @@ def test_trained_agent_is_saved_and_loaded(
     progress = list(csv.DictReader((tmp_path / "progress.csv").open()))
     assert [row["episode"] for row in progress] == ["1", "2"]
     assert [row["decisions"] for row in progress] == ["24", "48"]
+    assert {row["traffic"] for row in progress} == {INTERSECTION.route_file.parent.name}
     assert all(float(row["waiting_time_s"]) >= 0 for row in progress)
 
     _, policy = load_agent(model_file, algorithm)

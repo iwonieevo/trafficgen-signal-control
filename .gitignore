@@ -42,7 +42,6 @@ events.out.tfevents.*
 
 # Generated traffic, controllers, simulations and experiment outputs
 /outputs/
-/results/
 /plots/
 *.output.xml
 *.out.xml

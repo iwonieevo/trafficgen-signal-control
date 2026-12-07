@@ -85,6 +85,13 @@ def test_shared_policy_is_trained_saved_and_loaded(tmp_path, caplog):
     # The progress of every episode shows the traffic of the whole network.
     episodes = [line for line in caplog.messages if line.lstrip().startswith(("1 ", "2 "))]
     assert len(episodes) == 2
+    # progress.csv has the same episodes, with the traffic of the whole network.
+    progress = (tmp_path / "progress.csv").read_text().splitlines()
+    assert progress[0] == "episode,traffic,decisions,waiting_time_s,stopped,elapsed_s"
+    assert [line.split(",")[:3] for line in progress[1:]] == [
+        ["1", GRID.route_file.parent.name, "96"],
+        ["2", GRID.route_file.parent.name, "192"],
+    ]
     assert all(" s " in line for line in episodes)
 
     _, policy = load_agent(model_file, "ppo")

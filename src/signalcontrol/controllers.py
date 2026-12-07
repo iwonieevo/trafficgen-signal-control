@@ -14,6 +14,7 @@ A controller is chosen with ``network``, ``random`` or the path of a ``controlle
       programs.add.xml      kind "program": fixed-time signal programs
       model.zip             kind "agent": a trained DQN or PPO agent
       monitor.csv           kind "agent": reward and length of every training episode
+      progress.csv          kind "agent": waiting time and stopped vehicles per episode
 
 ``controller.json`` holds:
 

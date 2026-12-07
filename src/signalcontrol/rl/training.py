@@ -18,8 +18,9 @@ logger of this module, at level INFO; the scripts show these messages.
 
 A trained agent is a controller directory (see ``signalcontrol.controllers``) with
 ``model.zip`` (the network, loaded with ``load_agent``), ``controller.json`` (the network,
-the algorithm and settings it runs with, and how it was trained) and ``monitor.csv`` (the
-reward and length of every training episode).
+the algorithm and settings it runs with, and how it was trained), ``monitor.csv`` (the
+reward and length of every training episode) and ``progress.csv`` (the traffic of every
+training episode, as logged, for a learning curve).
 
 Sources:
 
@@ -31,6 +32,7 @@ Sources:
 - sumo-rl examples: https://github.com/LucasAlegre/sumo-rl/tree/main/experiments
 """
 
+import csv
 import logging
 import math
 import time
@@ -70,6 +72,10 @@ DEFAULT_HYPERPARAMETERS: dict[str, dict[str, Any]] = {
 }
 
 
+PROGRESS_FILE = "progress.csv"
+PROGRESS_COLUMNS = ("episode", "traffic", "decisions", "waiting_time_s", "stopped", "elapsed_s")
+
+
 class TrainingProgress(BaseCallback):
     """Log one line per training episode: decisions so far, traffic and time left.
 
@@ -77,6 +83,11 @@ class TrainingProgress(BaseCallback):
     the whole network: the waiting time of the vehicles in it, and how many of them stand.
     Both are lower when the agent gets better. The reward is not shown: the default
     reward, the change in waiting time, sums up to about 0 over a whole episode.
+
+    With a progress file, every episode is also written there as a row of
+    ``PROGRESS_COLUMNS`` as soon as it ends, so a running training can be followed.
+    ``traffic`` is the name of the simulation config the episode drew, the directory of its
+    route file: traffic of different volume gives different waiting times.
     """
 
     HEADER = (
@@ -84,18 +95,24 @@ class TrainingProgress(BaseCallback):
         f"{'elapsed':>11}  {'left':>11}"
     )
 
-    def __init__(self, total_timesteps: int) -> None:
+    def __init__(self, total_timesteps: int, progress_file: Path | None = None) -> None:
         super().__init__()
         self.total_timesteps = total_timesteps
+        self.progress_file = progress_file
         self.episodes = 0
         self._waiting: list[float] = []
         self._stopped: list[float] = []
         self._episode_start = 0
+        self._traffic = ""
         self._started = time.perf_counter()
 
     def _on_training_start(self) -> None:
         self._started = time.perf_counter()
         logger.info(self.HEADER)
+        self._traffic = self._current_traffic()
+        if self.progress_file is not None:
+            with self.progress_file.open("w", newline="") as file:
+                csv.writer(file).writerow(PROGRESS_COLUMNS)
 
     def _on_step(self) -> bool:
         # All lights share one simulation, so the first info describes the whole network.
@@ -108,16 +125,31 @@ class TrainingProgress(BaseCallback):
             elapsed = time.perf_counter() - self._started
             done = min(self.num_timesteps, self.total_timesteps)
             left = elapsed / done * (self.total_timesteps - done)
-            waiting = f"{np.mean(self._waiting):.1f} s" if self._waiting else "n/a"
-            stopped = f"{np.mean(self._stopped):.1f}" if self._stopped else "n/a"
+            mean_waiting = float(np.mean(self._waiting)) if self._waiting else math.nan
+            mean_stopped = float(np.mean(self._stopped)) if self._stopped else math.nan
+            waiting = "n/a" if math.isnan(mean_waiting) else f"{mean_waiting:.1f} s"
+            stopped = "n/a" if math.isnan(mean_stopped) else f"{mean_stopped:.1f}"
             logger.info(
                 f"{self.episodes:>7}  {done:>9} {done / self.total_timesteps:>4.0%}  "
                 f"{waiting:>9}  {stopped:>8}  {format_duration(elapsed):>11}  "
                 f"{format_duration(left):>11}"
             )
+            if self.progress_file is not None:
+                row = (
+                    self.episodes, self._traffic, done, mean_waiting, mean_stopped,
+                    round(elapsed, 1),
+                )  # fmt: skip
+                with self.progress_file.open("a", newline="") as file:
+                    csv.writer(file).writerow(row)
+            # The environment has already started the next episode.
+            self._traffic = self._current_traffic()
             self._waiting, self._stopped = [], []
             self._episode_start = self.num_timesteps
         return True
+
+    def _current_traffic(self) -> str:
+        """Name of the simulation config of the current episode."""
+        return Path(self.training_env.get_attr("route_file")[0]).parent.name
 
     def _on_training_end(self) -> None:
         if self.num_timesteps > self._episode_start:
@@ -183,7 +215,11 @@ def train_agent(
     hyperparameters: dict[str, Any] | None = None,
     simulation_configs: Sequence[Path] | None = None,
 ) -> Path:
-    """Train an agent and save it as a controller, with its training log.
+    """Train an agent and save it as a controller, with its training logs.
+
+    ``monitor.csv`` (reward and length per episode, from Stable-Baselines3) and
+    ``progress.csv`` (traffic per episode, see ``TrainingProgress``) are written while it
+    trains; ``model.zip`` and ``controller.json`` when it is done.
 
     Args:
         algorithm: ``dqn`` or ``ppo``.
@@ -224,7 +260,10 @@ def train_agent(
     try:
         model = ALGORITHMS[algorithm]("MlpPolicy", monitored, seed=seed, verbose=0, **parameters)
         started = time.perf_counter()
-        model.learn(total_timesteps=total_timesteps, callback=TrainingProgress(total_timesteps))
+        model.learn(
+            total_timesteps=total_timesteps,
+            callback=TrainingProgress(total_timesteps, output / PROGRESS_FILE),
+        )
         seconds = time.perf_counter() - started
     finally:
         monitored.close()

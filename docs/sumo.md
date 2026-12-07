@@ -108,6 +108,8 @@ After a change of the network, tune the programs again with the commands above.
 
 Simulated with `scripts/simulate.py`, SUMO seed 1000. The programs of a level are the best ones for its run; at x16, programs with less waiting let far more vehicles wait outside the network. The earlier tuning from the expected flows of the generator gave a 65 s cycle at x12, which waited 14.6 s on the same run: counting the drawn vehicles makes the design hour of x12 a little busier, and the longer cycle costs 2 s. The numbers in the limits below were measured with that earlier tuning; they show the direction of each effect.
 
+`notebooks/grid_experiments.ipynb` makes `fixed-x7` and `fixed-x12` again from the same design runs and compares them with RL agents and random control on test days the tuning did not see.
+
 **Limits.** This is what an RL agent is compared against, so it matters what the method cannot do:
 
 - *One design hour.* The programs fit the busiest hour of one morning. The same run starts at 07:00 with 40% of that traffic, and gets the long cycle all the same. The table shows what a wrong level costs: `fixed-x16` on the x7 run waits almost four times as long as `fixed-x7`, and `fixed-x7` on the x16 run lets the queues grow out of the network.

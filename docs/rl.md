@@ -82,7 +82,7 @@ episode        decisions    waiting   stopped      elapsed         left
 
 `waiting` and `stopped` are means over the decisions of the episode, for the whole network, as sumo-rl reports them. They fall as the agent learns, but differ between simulation configs, so compare episodes on the same traffic, or simulate the agent for the measures of [Evaluation](#evaluation). The total reward is not shown: the default reward, the change in waiting time, sums up to about 0 over an episode. PPO trains in whole rollouts of `n_steps` decisions per light, so it can run a little past `--timesteps`; the first line says by how much.
 
-A trained agent is a directory with `model.zip`, `controller.json` and `monitor.csv` (the total reward and length of every training episode, for a learning curve). `controller.json` has the kind `agent`, the network and its SHA-256, the traffic lights, under `agent` the algorithm and the environment settings it runs with, and under `made_by` the simulation configs, timesteps, seed, episode length, hyperparameters and training time. See [simulation.md](simulation.md#controllers).
+A trained agent is a directory with `model.zip`, `controller.json`, `monitor.csv` (the total reward and length of every training episode, from Stable-Baselines3) and `progress.csv` (the lines above as a table, for a learning curve: `episode`, `traffic` (the name of the simulation config the episode drew), `decisions` so far, `waiting_time_s`, `stopped`, `elapsed_s`). Both CSV files grow while the agent trains, so a long training can be followed with them. `controller.json` has the kind `agent`, the network and its SHA-256, the traffic lights, under `agent` the algorithm and the environment settings it runs with, and under `made_by` the simulation configs, timesteps, seed, episode length, hyperparameters and training time. See [simulation.md](simulation.md#controllers).
 
 ## Environment
 
@@ -177,51 +177,27 @@ The measures come from the trips SUMO writes for every vehicle, so they do not d
 | `travel_time_s` | Time from departure to arrival |
 | `depart_delay_s` | Time waited outside the network because the entry lane was full |
 
-Vehicles still on the way when an episode ends are included with what they have reached so far, and counted in `unfinished`. Vehicles that could not enter the network before the end are not counted at all, so with long queues outside the network, compare `vehicles` too.
+Vehicles still on the way when an episode ends are included with what they have reached so far, and counted in `unfinished`. Vehicles that could not enter the network before the end are not counted at all, so with long queues outside the network, compare `vehicles` too. The waiting time only covers the time inside the network: a controller can lower it by letting vehicles wait to enter. With heavy traffic, compare the delay of the whole trip as well, `time_loss_s` plus `depart_delay_s`, as in [Results](#results).
 
 Trained agents choose the most likely action, with the settings they were trained with. `network` is the program of the network: on both example networks, 42 s of green per direction in a 90 s cycle, with offset 0 on the grid. `random` takes a random action every decision, seeded with the SUMO seed.
 
 ## Results
 
-### Single intersection, x20
+`notebooks/grid_experiments.ipynb` runs the experiments for the report on the 2x2 grid and holds the tables, plots and discussion. In short:
 
-Trained with the setup of [Running](#running), measured with the scripts of that time (`evaluate_agents.py`, since replaced by the loop of [Evaluation](#evaluation), with the same measures): DQN and PPO trained for 36000 decisions (50 hours of traffic, about 30 minutes each on a laptop) on ten hours of 2017-04-03 to 2017-04-07, 10:00 and 16:00, at 20 times the Kaggle volume, about 1500 to 2150 vehicles per hour. Tested on 10:00 of 2017-04-10, 11 and 12, which no agent saw in training, with three SUMO seeds each: nine episodes per controller.
+- **Setup.** DQN and PPO agents with the shared policy, the default reward and hyperparameters and training seed 0, trained once for 28,800 decisions (10 hours of traffic) and once for 144,000 (50 hours), on 30 one-hour configs of 2017-04-03 to 04-07 at x7, x12 and x16. They are compared with `random` and the fixed-time programs `fixed-x7` and `fixed-x12` of [sumo.md](sumo.md#fixed-time-baselines). The test days, 2017-04-10 to 04-12, 07:00 to 13:00, run in three scenarios: x7, x12, and mixed (x7, x7, x12, x16, x12, x7), each with SUMO seeds 1000 and 1001.
+- **Light traffic.** At x7 the agents match the program tuned for x7: `dqn-long` waits 4.8 s per vehicle against 4.6 s, with a delay (time loss plus depart delay) of 15.6 s against 15.4 s.
+- **Heavy traffic.** At x12 and in the mixed scenario the agents wait less inside the network than the fixed-time programs, but let queues grow on the entry roads of `A0`, where almost all traffic enters. Counted with that time, `fixed-x12` has by far the lowest delay: 29 s against 118 to 168 s at x12, and 58 s against 451 to 509 s in the mixed scenario. The agents are worse than `random` there. Their reward, the decrease of the waiting time on the lanes into a light, does not see vehicles that cannot enter the network.
+- **Training length.** Five times more training changes little; most of the learning happens in the first hours of traffic.
+- **Measures.** The ranking depends on the measure: by waiting time alone the agents would look best in every scenario. Compare the delay and the depart delay as well, see [Evaluation](#evaluation).
 
-| Controller | Waiting time | Time loss | Depart delay | Vehicles |
-|---|---|---|---|---|
-| Fixed-time, 90 s cycle | 32.1 s (+/- 7.6) | 45.1 s | 47.3 s | 1581 |
-| Random | 21.1 s (+/- 7.3) | 39.0 s | 15.6 s | 1622 |
-| DQN | **13.8 s** (+/- 6.0) | 33.3 s | 8.4 s | 1625 |
-| PPO | **14.0 s** (+/- 5.5) | 33.7 s | 6.6 s | 1627 |
-
-Means per vehicle over the nine episodes, in brackets the standard deviation between episodes. Per test day, the waiting time of DQN is 9.9 s, 21.8 s and 9.7 s, against 27.2 s, 42.1 s and 27.1 s with the fixed-time program: the order of the controllers is the same on every day.
-
-What this shows, and what it does not:
-
-- Both agents wait less than half as long as with the fixed-time program, and about a third less than with random actions. DQN and PPO end up close to each other.
-- Random actions beat the fixed-time program. With a decision every 5 s and at least 5 s of green, random switching works like a short cycle, and the 90 s cycle is too long for this volume: the tuning of the grid in [sumo.md](sumo.md) found the same. So the fixed-time program here is a weak baseline, and the gain against a tuned program will be smaller.
-- One training seed per algorithm and three test hours: a direction, not a result to report without more seeds.
-- Fewer vehicles enter the network with the fixed-time program, because its queues block the entry lanes; the waiting time of the vehicles that never entered is not counted, so it favours the fixed-time program, not the agents.
-
-### Grid 2x2, x12
-
-The grid setup of [Running](#running), measured the same way: one shared policy for the four lights, DQN and PPO trained for 57600 decisions over all lights (20 hours of traffic, about 16 minutes each on a laptop) on the same ten hours as the single intersection, at 12 times the Kaggle volume, about 890 to 1320 vehicles per hour in the whole grid. Tested on 10:00 of 2017-04-10, 11 and 12 with three SUMO seeds each, on the network as it was before [#22](https://github.com/iwonieevo/trafficgen-signal-control/pull/22), with 100 m entry roads, and the default programs, offset 0. The entry roads are 300 m long now, so these numbers come from the earlier network.
-
-| Controller | Waiting time | Time loss | Depart delay | Vehicles |
-|---|---|---|---|---|
-| Fixed-time, 90 s cycle | 24.3 s (+/- 2.2) | 35.5 s | 1.3 s | 977 |
-| Random | 17.2 s (+/- 3.1) | 33.3 s | 3.9 s | 976 |
-| DQN, shared | **6.9 s** (+/- 3.5) | 19.0 s | 2.0 s | 976 |
-| PPO, shared | **7.7 s** (+/- 2.8) | 20.2 s | 1.1 s | 978 |
-
-Per test day, DQN waits 4.7 s, 11.5 s and 4.4 s, against 25.9 s, 25.5 s and 21.4 s with the fixed-time programs. As on the single intersection, both agents wait about a third as long as with the default programs, and the default programs are untuned. The tuned programs of [sumo.md](sumo.md#fixed-time-baselines) nearly halve the waiting time at x12 on their run (29.0 s to 16.6 s, on the network with 300 m entries and six morning hours), so they are the baseline to compare with. The same limits as above apply: one training seed and three test hours.
+Earlier results, against the untuned 90 s programs of the networks and with the scripts of that time, are in the history of this file.
 
 ## Next steps
 
-- **A tuned fixed-time baseline.** The 90 s program of the network is not tuned for any volume. The programs from Webster's method for `grid-2x2` ([sumo.md](sumo.md#fixed-time-baselines)) show how much tuning changes; the single intersection needs the same, or the comparison runs on the grid.
+- **A reward that sees the queues outside the network.** With heavy traffic the agents let vehicles wait to enter, which their reward does not count (see [Results](#results)). The `pressure` reward, a reward with the depart delay or the queues of the entry roads, or such queues in the observation may fix this.
 - **Cooperation on the grid.** The shared policy sees only its own junction. Observations of neighbouring lights, or a reward of the whole network, may let the lights coordinate, as the offsets of the fixed-time programs do.
 - **Tuning.** Training length, learning rates, `delta_time`, the reward, and several training seeds per algorithm, since one seed shows a direction and not a result.
-- **More traffic levels.** Training and testing at the levels of the fixed-time baselines, x1, x7, x12 and x16, and across the day.
 - **The actuated baseline** for the comparison of milestone E5.
 
 ## Code

@@ -1,6 +1,17 @@
-"""Paths and durations in the messages of the scripts."""
+"""Paths, durations and measures in the messages of the scripts."""
 
 from pathlib import Path
+from typing import Any
+
+# The measures of a simulation as the scripts print them: key, label, format.
+MEASURE_LINES = (
+    ("vehicles", "vehicles", "{:.0f}"),
+    ("unfinished", "still on the way at the end", "{:.0f}"),
+    ("waiting_time_s", "waiting time per vehicle", "{:.1f} s"),
+    ("time_loss_s", "time loss per vehicle", "{:.1f} s"),
+    ("travel_time_s", "travel time per vehicle", "{:.1f} s"),
+    ("depart_delay_s", "depart delay per vehicle", "{:.1f} s"),
+)
 
 
 def short_path(path: str | Path) -> str:
@@ -22,3 +33,12 @@ def format_duration(seconds: float) -> str:
         return f"{minutes} min {rest:02d} s"
     hours, minutes = divmod(minutes, 60)
     return f"{hours} h {minutes:02d} min"
+
+
+def format_measures(measures: dict[str, Any]) -> list[str]:
+    """The measures of a simulation, one line each, for messages."""
+    lines = []
+    for key, label, form in MEASURE_LINES:
+        value = measures.get(key)
+        lines.append(f"  {label:<29} {'n/a' if value is None else form.format(value)}")
+    return lines

@@ -1,5 +1,6 @@
 """Run the signal control environment, the baselines and short training in SUMO."""
 
+import csv
 import json
 import logging
 import subprocess
@@ -175,6 +176,11 @@ def test_trained_agent_is_saved_and_loaded(
     assert record["agent"]["algorithm"] == algorithm
     assert record["made_by"]["total_timesteps"] == 48
     assert (tmp_path / "monitor.csv").is_file()
+    progress = list(csv.DictReader((tmp_path / "progress.csv").open()))
+    assert [row["episode"] for row in progress] == ["1", "2"]
+    assert [row["decisions"] for row in progress] == ["24", "48"]
+    assert {row["traffic"] for row in progress} == {INTERSECTION.route_file.parent.name}
+    assert all(float(row["waiting_time_s"]) >= 0 for row in progress)
 
     _, policy = load_agent(model_file, algorithm)
     environment = make_env(INTERSECTION, SHORT)
@@ -210,6 +216,7 @@ def test_scripts_train_and_simulate(tmp_path):
         "controller.json",
         "model.zip",
         "monitor.csv",
+        "progress.csv",
     ]
 
     simulation = subprocess.run(

@@ -1,4 +1,4 @@
-"""Simulate generated traffic with every kind of controller in SUMO, and compare reruns.
+"""Simulate generated traffic with every kind of controller in SUMO, and replay it.
 
 Every output goes to ``tmp_path``: the generated traffic, the tuned programs and the agents
 are made by the tests. Agents are trained for a few decisions only, enough to save, load
@@ -14,7 +14,7 @@ import pytest
 
 from signalcontrol.rl import EnvSettings, make_env
 from signalcontrol.rl.training import train_agent
-from signalcontrol.simulation import simulate
+from signalcontrol.simulation import replay, simulate
 from signalcontrol.sumo import read_simulation_config
 
 REPO_ROOT = Path(__file__).parents[2]
@@ -47,14 +47,13 @@ def train_short_agent(config: Path, output: Path, delta_time: int = 5) -> Path:
 
 
 @pytest.mark.parametrize("controller", ["network", "random", "tuned"])
-def test_simulation_is_stored_and_a_rerun_is_the_same(tmp_path, grid_simulation, controller):
+def test_simulation_is_stored_and_replays_the_same(tmp_path, grid_simulation, controller):
     spec = tune(grid_simulation, tmp_path / "tuned") if controller == "tuned" else controller
     output = tmp_path / "sim"
 
     simulation = simulate(grid_simulation, spec, seed=3, output_dir=output)
 
     assert simulation.output_dir == output.resolve()
-    assert simulation.comparison is None
     assert sorted(path.name for path in output.iterdir()) == ["simulation.json", "tripinfo.xml"]
     record = json.loads((output / "simulation.json").read_text())
     assert record == simulation.record
@@ -63,21 +62,33 @@ def test_simulation_is_stored_and_a_rerun_is_the_same(tmp_path, grid_simulation,
     assert record["seed"] == 3
     assert record["measures"]["vehicles"] > 0
 
-    again = simulate(grid_simulation, spec, seed=3, output_dir=output)
-    assert again.comparison is not None
-    assert not again.comparison.controller_changed
-    assert again.comparison.differences == []
+    stored = sorted((path.name, path.stat().st_mtime_ns) for path in output.iterdir())
+    again = replay(output)
+    assert again.same and again.changed == []
+    assert again.record["measures"] == record["measures"]
+    # A replay writes nothing.
+    assert sorted((path.name, path.stat().st_mtime_ns) for path in output.iterdir()) == stored
+
+    # The same inputs again replace the stored simulation.
+    assert simulate(grid_simulation, spec, seed=3, output_dir=output).record == record
 
 
-def test_rerun_notices_a_changed_controller(tmp_path, grid_simulation):
+def test_replay_names_the_inputs_that_changed(tmp_path, grid_simulation):
     controller = tune(grid_simulation, tmp_path / "tuned")
     simulate(grid_simulation, controller, output_dir=tmp_path / "sim")
     tune(grid_simulation, tmp_path / "tuned", "--min-green", "20")
+    routes = grid_simulation.parent / "routes.rou.xml"
+    routes.write_text(routes.read_text().replace("</routes>", "<!-- edited --></routes>"))
 
-    again = simulate(grid_simulation, controller, output_dir=tmp_path / "sim")
+    again = replay(tmp_path / "sim")
 
-    assert again.comparison is not None
-    assert again.comparison.controller_changed
+    assert again.changed == ["routes", "controller"]
+    assert not again.same
+
+
+def test_replay_needs_a_stored_simulation(tmp_path):
+    with pytest.raises(ValueError, match="simulation.json is missing"):
+        replay(tmp_path)
 
 
 def test_agent_runs_with_the_settings_it_was_trained_with(tmp_path, grid_simulation):
@@ -118,16 +129,27 @@ def test_network_without_traffic_lights_runs_only_as_it_is():
         simulate(NO_LIGHTS, "random")
 
 
-def test_script_simulates_and_compares_a_rerun(tmp_path, grid_simulation):
+def test_scripts_simulate_and_replay(tmp_path, grid_simulation):
     output = tmp_path / "sim"
     arguments = [str(grid_simulation), "--controller", "random", "--output-dir", str(output)]
     result = run_script("simulate", *arguments)
     assert result.returncode == 0, result.stderr
     assert "waiting time per vehicle" in result.stdout
 
-    again = run_script("simulate", *arguments)
+    assert "scripts/replay.py" in result.stdout
+
+    again = run_script("replay", str(output))
     assert again.returncode == 0, again.stderr
     assert "same as the stored simulation" in again.stdout
+
+    record = output / "simulation.json"
+    changed = json.loads(record.read_text())
+    changed["measures"]["waiting_time_s"] += 1
+    record.write_text(json.dumps(changed))
+    differs = run_script("replay", str(output))
+    assert differs.returncode != 0
+    assert "differs: waiting_time_s" in differs.stdout
+    assert "different measures" in differs.stderr
 
     other = run_script("simulate", *arguments, "--seed", "7")
     assert other.returncode != 0

@@ -42,6 +42,8 @@ uv run python scripts/simulate.py outputs/traffic/single-test-x20-0410-10/simula
 uv run python scripts/train_agent.py outputs/traffic/grid-train-x12-*/simulation.sumocfg --algorithm ppo --timesteps 57600 --output-dir outputs/controllers/grid-ppo-x12
 ```
 
+`notebooks/rl_training.ipynb` walks through these steps on the grid: training a DQN and a PPO agent on three hours of generated traffic, their progress per episode from `progress.csv` and `monitor.csv`, `controller.json`, simulating and replaying an agent, an agent refused on another network, and watching it in sumo-gui, with screenshots.
+
 Comparing the agents with other controllers is described in [Evaluation](#evaluation). The tuned fixed-time programs of the grid, such as `fixed-x12`, are made with `scripts/tune_fixed_time.py`, see [sumo.md](sumo.md#fixed-time-baselines). Everything in `outputs/` is generated and ignored by git.
 
 ## Scripts

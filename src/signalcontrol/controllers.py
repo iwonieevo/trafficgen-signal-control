@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from signalcontrol.messages import short_path
 from signalcontrol.rl.env import EnvSettings
 from signalcontrol.rl.evaluation import Policy
 from signalcontrol.sumo import (
@@ -136,9 +137,9 @@ def check_fits(controller: Controller, files: SimulationFiles) -> None:
     if actual != controller.record["network_sha256"]:
         raise ValueError(
             f"controller {controller.name} was made for the network "
-            f"{controller.record['network']}, but {files.net_file} differs from it "
-            f"(SHA-256 {actual}). If you are sure the controller fits, set "
-            f"network_sha256 in {controller.record_file} to this value"
+            f"{short_path(controller.record['network'])}, but {short_path(files.net_file)} "
+            f"differs from it (SHA-256 {actual}). If you are sure the controller fits, set "
+            f"network_sha256 in {short_path(controller.record_file)} to this value"
         )
 
 

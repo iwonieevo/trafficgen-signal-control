@@ -94,6 +94,7 @@ Notebooks, opened with `uv run jupyter lab`. Each has its settings in its first 
 - `notebooks/junction_counts_fit.ipynb`: how well the junction counts models fit the data.
 - `notebooks/network_flows.ipynb`: what the network flows do with a week of counts.
 - `notebooks/traffic_generation.ipynb`: the whole traffic generator for one day, run in SUMO and compared with the requested counts.
+- `notebooks/rl_training.ipynb`: the reinforcement learning step on the 2x2 grid: training DQN and PPO agents, their progress, running, replaying and watching a trained agent.
 - `notebooks/grid_experiments.ipynb`: the experiments for the report: DQN and PPO agents against tuned fixed-time programs and random control on the 2x2 grid, in three test scenarios. A first run takes about three hours, see the notebook.
 
 ## Development
